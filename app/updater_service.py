@@ -19,6 +19,7 @@ ALLOWED_DOWNLOAD_HOSTS = (
     "objects.githubusercontent.com",
     "release-assets.githubusercontent.com",
 )
+CRT_DLL_PREFIXES = ("ucrtbase.dll", "vcruntime", "msvcp", "concrt", "api-ms-win-")
 MAX_UPDATE_ZIP_BYTES = 350 * 1024 * 1024
 
 
@@ -36,8 +37,15 @@ def _default_requester(method: str, url: str, headers=None, timeout: int = 20, s
 
 
 def _default_launcher(script_path: Path) -> None:
-    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(subprocess, "DETACHED_PROCESS", 0)
-    subprocess.Popen(["cmd.exe", "/c", str(script_path)], creationflags=flags, close_fds=True)
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    subprocess.Popen(
+        ["cmd.exe", "/c", str(script_path)],
+        creationflags=flags,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        close_fds=True,
+    )
 
 
 def normalize_update_repo(raw: str) -> str:
@@ -143,12 +151,29 @@ def check_for_update(
     }
 
 
-def _safe_extract_zip(zip_path: Path, staging_dir: Path) -> None:
+def _is_unchanged_crt_dll(info: zipfile.ZipInfo, install_dir: Path | None) -> bool:
+    if install_dir is None or info.is_dir():
+        return False
+    parts = Path(info.filename).parts
+    if "_internal" not in parts:
+        return False
+    idx = parts.index("_internal")
+    rel_parts = parts[idx + 1 :]
+    if not rel_parts:
+        return False
+    if not rel_parts[-1].lower().startswith(CRT_DLL_PREFIXES):
+        return False
+    existing = install_dir / "_internal" / Path(*rel_parts)
+    return existing.is_file() and existing.stat().st_size == info.file_size
+
+
+def _safe_extract_zip(zip_path: Path, staging_dir: Path, install_dir: Path | None = None) -> None:
     staging_root = staging_dir.resolve()
     with zipfile.ZipFile(zip_path, "r") as zf:
         bad_member = zf.testzip()
         if bad_member is not None:
             raise UpdateError(f"El archivo descargado está dañado ({bad_member}).")
+        to_extract: list[zipfile.ZipInfo] = []
         for info in zf.infolist():
             member_path = Path(info.filename)
             if member_path.is_absolute() or ".." in member_path.parts:
@@ -156,7 +181,10 @@ def _safe_extract_zip(zip_path: Path, staging_dir: Path) -> None:
             target = (staging_root / member_path).resolve()
             if not target.is_relative_to(staging_root) and target != staging_root:
                 raise UpdateError("El paquete .zip contiene rutas fuera de destino.")
-        zf.extractall(staging_root)
+            if not _is_unchanged_crt_dll(info, install_dir):
+                to_extract.append(info)
+        for info in to_extract:
+            zf.extract(info, staging_root)
 
 
 def _locate_package_root(staging_dir: Path) -> Path:
@@ -173,6 +201,7 @@ def download_and_stage_update(
     version_tag: str,
     expected_sha256: str = "",
     requester: Callable | None = None,
+    install_dir: Path | None = None,
 ) -> Path:
     """Download, verify, and extract a GitHub Release zip into local staging."""
     safe_url = _validate_github_download_url(download_url)
@@ -221,7 +250,7 @@ def download_and_stage_update(
         raise UpdateError("La verificación de integridad SHA-256 del paquete falló.")
 
     try:
-        _safe_extract_zip(zip_path, staging_dir)
+        _safe_extract_zip(zip_path, staging_dir, install_dir=install_dir)
         return _locate_package_root(staging_dir)
     except UpdateError:
         shutil.rmtree(staging_dir, ignore_errors=True)
@@ -262,11 +291,12 @@ def write_windows_update_script(
     if pid_val > 0:
         lines.extend(
             [
+                "ping -n 2 127.0.0.1 >nul",
                 ":wait_loop",
-                'tasklist /FI "PID eq %TARGET_PID%" 2>nul | find "%TARGET_PID%" >nul',
-                "if %errorlevel%==0 (",
-                "  if %TRIES% GEQ 30 goto swap_files",
-                "  set /a TRIES+=1",
+                "set /a TRIES+=1",
+                "if %TRIES% GTR 15 goto swap_files",
+                'tasklist /NH /FI "PID eq %TARGET_PID%" 2>nul | find "%TARGET_PID%" >nul',
+                "if not errorlevel 1 (",
                 "  ping -n 2 127.0.0.1 >nul",
                 "  goto wait_loop",
                 ")",
@@ -280,7 +310,6 @@ def write_windows_update_script(
             'copy /Y "%SRC_DIR%\\EstudioIA.exe" "%DST_DIR%\\EstudioIA.exe" >nul',
             'if exist "%SRC_DIR%\\EstudioIA.exe.config" copy /Y "%SRC_DIR%\\EstudioIA.exe.config" "%DST_DIR%\\EstudioIA.exe.config" >nul',
             'if exist "%SRC_DIR%\\_internal" (',
-            '  if exist "%DST_DIR%\\_internal" rmdir /S /Q "%DST_DIR%\\_internal"',
             '  xcopy "%SRC_DIR%\\_internal" "%DST_DIR%\\_internal\\" /E /I /Y /Q >nul',
             ")",
             'if exist "%SRC_DIR%\\Materiales" (',
@@ -316,13 +345,14 @@ def install_update_and_schedule_restart(
     if not info["update_available"]:
         return {"ok": True, "restarting": False, "version": info["current_version"]}
 
+    target_dir = install_dir if install_dir is not None else paths.get_app_root_dir()
     staged_root = download_and_stage_update(
         info["download_url"],
         info["latest_version"],
         expected_sha256=info["sha256"],
         requester=requester,
+        install_dir=target_dir,
     )
-    target_dir = install_dir if install_dir is not None else paths.get_app_root_dir()
     script_path = write_windows_update_script(staged_root, target_dir)
     (launcher or _default_launcher)(script_path)
     return {"ok": True, "restarting": True, "version": info["latest_version"]}

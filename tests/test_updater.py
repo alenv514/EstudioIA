@@ -3,6 +3,7 @@ import io
 import json
 import os
 import subprocess
+import sys
 import tempfile
 import unittest
 import zipfile
@@ -121,7 +122,8 @@ class UpdaterServiceTests(unittest.TestCase):
         (install_dir / "_internal").mkdir(parents=True)
         (install_dir / "Materiales" / "Biología").mkdir(parents=True)
         (install_dir / "EstudioIA.exe").write_bytes(b"OLD_EXE")
-        (install_dir / "_internal" / "stale.dll").write_bytes(b"STALE")
+        (install_dir / "_internal" / "ucrtbase.dll").write_bytes(b"UCRT123")
+        (install_dir / "_internal" / "app_mod.pyd").write_bytes(b"OLD")
         (install_dir / "Materiales" / "Biología" / "mi_apunte.pdf").write_bytes(b"%PDF-USER")
         (install_dir / "preset_config.json").write_text('{"api_key":"nvapi-keep"}', encoding="utf-8")
 
@@ -129,7 +131,8 @@ class UpdaterServiceTests(unittest.TestCase):
             {
                 "EstudioIA/EstudioIA.exe": b"NEW_EXE_BYTES",
                 "EstudioIA/EstudioIA.exe.config": b"<configuration/>",
-                "EstudioIA/_internal/fresh.dll": b"FRESH",
+                "EstudioIA/_internal/ucrtbase.dll": b"UCRT123",
+                "EstudioIA/_internal/app_mod.pyd": b"NEW",
                 "EstudioIA/Materiales/Química/guia_nueva.txt": b"Quimica",
                 "EstudioIA/preset_config.json": b'{"api_key":"SHOULD_NOT_OVERWRITE"}',
             }
@@ -150,7 +153,9 @@ class UpdaterServiceTests(unittest.TestCase):
             "1.2.0",
             expected_sha256=good_hash,
             requester=fake_dl,
+            install_dir=install_dir,
         )
+        self.assertFalse((staged_root / "_internal" / "ucrtbase.dll").exists())
         script_path = updater_service.write_windows_update_script(
             staged_root,
             install_dir,
@@ -161,11 +166,37 @@ class UpdaterServiceTests(unittest.TestCase):
         self.assertEqual(completed.returncode, 0, completed.stderr)
         self.assertEqual((install_dir / "EstudioIA.exe").read_bytes(), b"NEW_EXE_BYTES")
         self.assertEqual((install_dir / "EstudioIA.exe.config").read_bytes(), b"<configuration/>")
-        self.assertTrue((install_dir / "_internal" / "fresh.dll").is_file())
-        self.assertFalse((install_dir / "_internal" / "stale.dll").exists())
+        self.assertEqual((install_dir / "_internal" / "ucrtbase.dll").read_bytes(), b"UCRT123")
+        self.assertEqual((install_dir / "_internal" / "app_mod.pyd").read_bytes(), b"NEW")
         self.assertEqual((install_dir / "Materiales" / "Biología" / "mi_apunte.pdf").read_bytes(), b"%PDF-USER")
         self.assertTrue((install_dir / "Materiales" / "Química" / "guia_nueva.txt").is_file())
         self.assertEqual(json.loads((install_dir / "preset_config.json").read_text("utf-8"))["api_key"], "nvapi-keep")
+
+    def test_windows_batch_wait_loop_terminates_cleanly_with_live_pid(self) -> None:
+        install_dir = Path(self.temp_dir.name) / "LiveWaitApp"
+        install_dir.mkdir(parents=True)
+        (install_dir / "EstudioIA.exe").write_bytes(b"OLD")
+        staged = Path(self.temp_dir.name) / "staging_1.0.3" / "EstudioIA"
+        staged.mkdir(parents=True)
+        (staged / "EstudioIA.exe").write_bytes(b"UPDATED")
+
+        sleeper = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(0.8)"])
+        try:
+            script_path = updater_service.write_windows_update_script(
+                staged,
+                install_dir,
+                target_pid=sleeper.pid,
+                relaunch=False,
+            )
+            script_text = script_path.read_text(encoding="utf-8")
+            self.assertNotIn("GEQ 30", script_text)
+            completed = subprocess.run(["cmd.exe", "/c", str(script_path)], capture_output=True, text=True, timeout=20)
+            self.assertEqual(completed.returncode, 0, completed.stderr)
+            self.assertEqual((install_dir / "EstudioIA.exe").read_bytes(), b"UPDATED")
+        finally:
+            if sleeper.poll() is None:
+                sleeper.kill()
+            sleeper.wait()
 
     def test_flask_update_endpoints_and_config_roundtrip(self) -> None:
         zip_bytes = _make_zip_bytes({"EstudioIA/EstudioIA.exe": b"EXE-V2", "EstudioIA/_internal/x.pyd": b"1"})
