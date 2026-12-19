@@ -485,6 +485,7 @@ class AIServiceAndFlaskTests(unittest.TestCase):
             css_text = css_res.get_data(as_text=True)
         self.assertIn("minmax(0, 1fr)", css_text)
         self.assertIn(".panel-fullscreen", css_text)
+        self.assertIn("max-height: calc(100vh - 32px);", css_text)
 
     def test_desktop_api_has_no_public_window_reference_for_pywebview_reflection(self) -> None:
         import main

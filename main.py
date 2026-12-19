@@ -72,8 +72,8 @@ def run_desktop_app() -> None:
         webview.create_window(
             "EstudioIA — Tu asistente de estudio",
             f"http://127.0.0.1:{port}",
-            width=1320,
-            height=820,
+            width=1260,
+            height=720,
             min_size=(900, 620),
             js_api=desktop_api,
         )

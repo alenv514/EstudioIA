@@ -10,8 +10,14 @@ if ($cleanVer -notmatch '^\d+\.\d+\.\d+$') {
     throw "Usa formato semantico, por ejemplo: 1.0.1"
 }
 
-if (Get-Process -Name "EstudioIA" -ErrorAction SilentlyContinue) {
-    throw "Cierra EstudioIA.exe antes de generar el release."
+if (Test-Path "dist\EstudioIA") {
+    $distRoot = (Resolve-Path "dist\EstudioIA").Path
+    $distLocked = Get-Process -Name "EstudioIA" -ErrorAction SilentlyContinue | Where-Object {
+        $_.Path -and $_.Path.StartsWith($distRoot, [System.StringComparison]::OrdinalIgnoreCase)
+    }
+    if ($distLocked) {
+        throw "Cierra EstudioIA.exe de dist\EstudioIA antes de generar el release."
+    }
 }
 
 Set-Content -Path "app\version.py" -Value @"
