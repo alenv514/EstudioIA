@@ -128,6 +128,7 @@ class UpdaterServiceTests(unittest.TestCase):
         new_zip = _make_zip_bytes(
             {
                 "EstudioIA/EstudioIA.exe": b"NEW_EXE_BYTES",
+                "EstudioIA/EstudioIA.exe.config": b"<configuration/>",
                 "EstudioIA/_internal/fresh.dll": b"FRESH",
                 "EstudioIA/Materiales/Química/guia_nueva.txt": b"Quimica",
                 "EstudioIA/preset_config.json": b'{"api_key":"SHOULD_NOT_OVERWRITE"}',
@@ -159,6 +160,7 @@ class UpdaterServiceTests(unittest.TestCase):
         completed = subprocess.run(["cmd.exe", "/c", str(script_path)], capture_output=True, text=True, timeout=30)
         self.assertEqual(completed.returncode, 0, completed.stderr)
         self.assertEqual((install_dir / "EstudioIA.exe").read_bytes(), b"NEW_EXE_BYTES")
+        self.assertEqual((install_dir / "EstudioIA.exe.config").read_bytes(), b"<configuration/>")
         self.assertTrue((install_dir / "_internal" / "fresh.dll").is_file())
         self.assertFalse((install_dir / "_internal" / "stale.dll").exists())
         self.assertEqual((install_dir / "Materiales" / "Biología" / "mi_apunte.pdf").read_bytes(), b"%PDF-USER")

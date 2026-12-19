@@ -1,3 +1,6 @@
+import os
+import shutil
+
 from PyInstaller.utils.hooks import collect_all, collect_data_files, collect_submodules
 
 webview_datas, webview_binaries, webview_hiddenimports = collect_all("webview")
@@ -52,3 +55,5 @@ coll = COLLECT(
     upx=False,
     name="EstudioIA",
 )
+
+shutil.copy2("EstudioIA.exe.config", os.path.join(DISTPATH, "EstudioIA", "EstudioIA.exe.config"))

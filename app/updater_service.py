@@ -278,6 +278,7 @@ def write_windows_update_script(
             ":swap_files",
             'if not exist "%DST_DIR%" mkdir "%DST_DIR%"',
             'copy /Y "%SRC_DIR%\\EstudioIA.exe" "%DST_DIR%\\EstudioIA.exe" >nul',
+            'if exist "%SRC_DIR%\\EstudioIA.exe.config" copy /Y "%SRC_DIR%\\EstudioIA.exe.config" "%DST_DIR%\\EstudioIA.exe.config" >nul',
             'if exist "%SRC_DIR%\\_internal" (',
             '  if exist "%DST_DIR%\\_internal" rmdir /S /Q "%DST_DIR%\\_internal"',
             '  xcopy "%SRC_DIR%\\_internal" "%DST_DIR%\\_internal\\" /E /I /Y /Q >nul',
