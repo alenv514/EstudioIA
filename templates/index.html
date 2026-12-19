@@ -1,0 +1,447 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>EstudioIA — Tu asistente de estudio</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <aside class="sidebar">
+      <div class="brand">
+        <div class="brand-badge">IA</div>
+        <div>
+          <h1>EstudioIA</h1>
+          <p>Repaso inteligente</p>
+        </div>
+      </div>
+
+      <button id="btn-new-topic" class="btn btn-pink btn-full">+ Nuevo Tema</button>
+      <button id="btn-sync-library" class="btn btn-outline btn-full">Sincronizar carpeta</button>
+
+      <div class="sidebar-section-label">Mis Temas</div>
+      <nav id="topics-list" class="topics-list" aria-label="Lista de temas"></nav>
+
+      <div class="sidebar-footer">
+        <div id="api-status-pill" class="status-pill status-warn">Sin clave de IA</div>
+        <button id="btn-open-settings" class="btn btn-outline btn-full">Ajustes de IA</button>
+        <button id="btn-check-update" type="button" class="btn btn-outline btn-full btn-sm">Buscar actualización</button>
+      </div>
+    </aside>
+
+    <main class="main-area">
+      <div id="toast-banner" class="toast hidden" role="alert"></div>
+
+      <div id="onboarding-banner" class="onboarding-banner hidden">
+        <div>
+          <strong>Falta conectar tu clave gratuita de IA</strong>
+          <p>Elige Gemini o NVIDIA en Ajustes y pega tu API key para generar resúmenes, mapas, tarjetas, quizzes y sites.</p>
+        </div>
+        <button id="btn-banner-settings" class="btn btn-green">Configurar ahora</button>
+      </div>
+
+      <section id="empty-workspace" class="empty-workspace">
+        <div class="welcome-card">
+          <span class="pill pill-pink">Rosado · Blanco · Verde</span>
+          <h2>Prepara tu prueba paso a paso</h2>
+          <p>Crea un tema, sube tus PDFs, capturas de temario o apuntes, y estudia con resúmenes, tarjetas activas y quizzes.</p>
+          <button id="btn-empty-new-topic" class="btn btn-pink">Crear mi primer tema</button>
+        </div>
+      </section>
+
+      <section id="topic-workspace" class="topic-workspace hidden">
+        <header class="topic-header">
+          <div>
+            <h2 id="topic-title-heading">Tema</h2>
+            <p id="topic-desc-heading" class="topic-subtitle"></p>
+          </div>
+          <div class="topic-header-actions">
+            <span id="topic-mistakes-badge" class="pill pill-pink">0 fallos pendientes</span>
+            <button id="btn-delete-topic" class="btn btn-ghost-danger" title="Eliminar tema">Eliminar tema</button>
+          </div>
+        </header>
+
+        <div class="tabs-bar" role="tablist">
+          <button class="tab-btn active" data-tab="material">Material</button>
+          <button class="tab-btn" data-tab="summary">Resúmenes</button>
+          <button class="tab-btn" data-tab="mindmap">Mapa mental</button>
+          <button class="tab-btn" data-tab="flashcards">Tarjetas</button>
+          <button class="tab-btn" data-tab="quiz">Cuestionarios</button>
+          <button class="tab-btn" data-tab="site">Site interactivo</button>
+        </div>
+
+        <div id="loading-bar" class="loading-bar hidden">
+          <span class="spinner"></span>
+          <span id="loading-text">Procesando con IA...</span>
+        </div>
+
+        <div class="workspace-grid">
+          <div class="workspace-main">
+
+        <div id="tab-material" class="tab-panel active">
+          <div class="two-col">
+            <div class="card">
+              <h3>Subir PDFs o imágenes</h3>
+              <p class="muted">Puedes subir guías en PDF, diapositivas o capturas de un temario (.pdf, .png, .jpg, .webp).</p>
+              <label id="dropzone" class="dropzone" for="file-input">
+                <input id="file-input" type="file" accept=".pdf,.png,.jpg,.jpeg,.webp" multiple hidden />
+                <strong>Haz clic para elegir archivos</strong>
+                <span>o arrástralos y suéltalos aquí (máx. 30 MB por archivo)</span>
+              </label>
+
+              <div class="divider">o pega texto / apuntes</div>
+              <form id="text-source-form" class="stack">
+                <input id="text-source-title" type="text" placeholder="Título (ej. Apuntes Unidad 1)" />
+                <textarea id="text-source-content" rows="5" placeholder="Pega aquí tus apuntes o la lista de temas que entran en la prueba..." required></textarea>
+                <button type="submit" class="btn btn-outline">Guardar texto</button>
+              </form>
+            </div>
+
+            <div class="card">
+              <div class="card-head">
+                <h3>Material cargado</h3>
+                <div class="filter-group">
+                  <button id="btn-select-all-sources" type="button" class="btn btn-sm btn-outline">Todas</button>
+                  <button id="btn-select-none-sources" type="button" class="btn btn-sm btn-outline">Ninguna</button>
+                  <span id="sources-count" class="pill pill-green">0 fuentes</span>
+                </div>
+              </div>
+              <p class="muted">Marca con casilla qué archivos o apuntes usar al generar con la IA.</p>
+              <div id="sources-list" class="sources-list"></div>
+
+              <div class="gen-box">
+                <h4>Generar con IA desde este material</h4>
+                <div class="gen-actions">
+                  <button id="btn-gen-summary" class="btn btn-green">Generar Resumen clave</button>
+
+                  <div class="gen-inline">
+                    <select id="cards-count" aria-label="Cantidad de tarjetas">
+                      <option value="8">8 tarjetas</option>
+                      <option value="12" selected>12 tarjetas</option>
+                      <option value="20">20 tarjetas</option>
+                    </select>
+                    <button id="btn-gen-cards" class="btn btn-pink">Generar Tarjetas</button>
+                  </div>
+
+                  <div class="gen-inline">
+                    <select id="quiz-count" aria-label="Cantidad de preguntas">
+                      <option value="5">5 preguntas</option>
+                      <option value="10" selected>10 preguntas</option>
+                      <option value="15">15 preguntas</option>
+                    </select>
+                    <button id="btn-gen-quiz" class="btn btn-pink">Generar Quiz</button>
+                  </div>
+                </div>
+                <label class="checkbox-row">
+                  <input id="quiz-include-short" type="checkbox" checked />
+                  <span>Incluir preguntas abiertas cortas (evaluadas por IA)</span>
+                </label>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div id="tab-summary" class="tab-panel">
+          <div class="card summary-card">
+            <div class="card-head">
+              <h3>Resumen clave para la prueba</h3>
+              <button id="btn-regen-summary" class="btn btn-outline">Actualizar resumen</button>
+            </div>
+            <div id="summary-content" class="summary-content"></div>
+          </div>
+        </div>
+
+        <div id="tab-mindmap" class="tab-panel">
+          <div id="mindmap-card" class="card mindmap-card">
+            <div class="card-head">
+              <h3>Mapa mental interactivo</h3>
+              <div class="filter-group">
+                <button id="btn-mm-fullscreen" type="button" class="btn btn-sm btn-green">Ampliar mapa</button>
+                <button id="btn-mm-expand" type="button" class="btn btn-sm btn-outline">Expandir todo</button>
+                <button id="btn-mm-collapse" type="button" class="btn btn-sm btn-outline">Colapsar</button>
+                <button id="btn-regen-mindmap" type="button" class="btn btn-sm btn-pink">Regenerar mapa</button>
+              </div>
+            </div>
+            <div id="mindmap-empty" class="empty-inline">
+              Aún no hay mapa mental generado. Pulsa <strong>Generar</strong> en el panel de Herramientas para crear uno.
+            </div>
+            <div id="mindmap-stage" class="mindmap-stage hidden">
+              <div id="mindmap-tree" class="mindmap-tree"></div>
+              <div id="mindmap-inspector" class="mindmap-inspector">
+                <div class="mindmap-inspector-head">
+                  <strong id="mm-detail-title">Selecciona un nodo</strong>
+                  <span id="mm-detail-kind" class="pill pill-pink">Concepto</span>
+                </div>
+                <p id="mm-detail-body"></p>
+                <div id="mm-detail-keywords" class="keyword-row"></div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div id="tab-flashcards" class="tab-panel">
+          <div class="card">
+            <div class="card-head">
+              <div class="filter-group">
+                <button id="btn-cards-all" class="btn btn-sm btn-pink">Todas</button>
+                <button id="btn-cards-review" class="btn btn-sm btn-outline">Solo por repasar</button>
+              </div>
+              <div class="progress-wrap">
+                <span id="cards-progress-label" class="muted">0/0 dominadas</span>
+                <div class="progress-track">
+                  <div id="cards-progress-fill" class="progress-fill"></div>
+                </div>
+                <button id="btn-clear-cards" class="btn btn-sm btn-outline" title="Borrar todas las tarjetas del tema">Limpiar</button>
+              </div>
+            </div>
+
+            <div id="flashcard-empty" class="empty-inline hidden">
+              Aún no hay tarjetas en este filtro. Genera tarjetas desde la pestaña Material.
+            </div>
+
+            <div id="flashcard-stage" class="flashcard-stage hidden">
+              <div class="flashcard-meta">
+                <span id="card-index-label">Tarjeta 1 de 1</span>
+                <span id="card-status-pill" class="pill">Nueva</span>
+              </div>
+
+              <button id="flashcard-box" class="flashcard-box" type="button" title="Clic o Barra espaciadora para voltear">
+                <div id="flashcard-side-label" class="flashcard-side-label">PREGUNTA</div>
+                <div id="flashcard-text" class="flashcard-text"></div>
+                <div id="flashcard-hint" class="flashcard-hint"></div>
+                <div class="flashcard-flip-note">Clic aquí o pulsa Espacio para voltear</div>
+              </button>
+
+              <div class="flashcard-controls">
+                <button id="btn-card-prev" class="btn btn-outline">Anterior</button>
+                <div class="flashcard-grade-btns">
+                  <button id="btn-card-review" class="btn btn-rose-soft">Repasar luego</button>
+                  <button id="btn-card-mastered" class="btn btn-green">Me la sé</button>
+                </div>
+                <button id="btn-card-next" class="btn btn-outline">Siguiente</button>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div id="tab-quiz" class="tab-panel">
+          <div class="card">
+            <div id="quiz-lobby" class="quiz-lobby">
+              <h3>Práctica tipo prueba y repaso de fallos</h3>
+              <p class="muted">Practica todas las preguntas generadas o enfócate únicamente en las que fallaste.</p>
+              <div class="quiz-lobby-actions">
+                <button id="btn-start-quiz" class="btn btn-pink">Iniciar Quiz completo</button>
+                <button id="btn-start-mistakes" class="btn btn-green">Repasar preguntas falladas (0)</button>
+                <button id="btn-jump-review-cards" class="btn btn-outline hidden">Ir a tarjetas por repasar (0)</button>
+                <button id="btn-clear-quiz" class="btn btn-outline">Limpiar preguntas</button>
+              </div>
+              <div id="attempts-history" class="attempts-history"></div>
+            </div>
+
+            <div id="quiz-runner" class="quiz-runner hidden">
+              <div class="card-head">
+                <span id="quiz-progress-label" class="pill pill-pink">Pregunta 1 de 1</span>
+                <button id="btn-exit-quiz" class="btn btn-sm btn-outline">Salir</button>
+              </div>
+
+              <h3 id="quiz-question-text" class="quiz-question-text"></h3>
+              <div id="quiz-options-box" class="quiz-options-box"></div>
+
+              <div id="quiz-short-box" class="stack hidden">
+                <textarea id="quiz-short-input" rows="3" placeholder="Escribe tu respuesta con tus palabras..."></textarea>
+                <button id="btn-submit-short" class="btn btn-pink">Comprobar respuesta</button>
+              </div>
+
+              <div id="quiz-feedback-box" class="quiz-feedback hidden">
+                <strong id="quiz-feedback-title"></strong>
+                <p id="quiz-feedback-body"></p>
+                <p id="quiz-feedback-source" class="muted"></p>
+                <button id="btn-next-question" class="btn btn-green">Siguiente pregunta</button>
+              </div>
+            </div>
+
+            <div id="quiz-summary" class="quiz-summary hidden">
+              <span class="pill pill-green">Sesión completada</span>
+              <h3 id="quiz-score-title"></h3>
+              <p id="quiz-score-subtitle" class="muted"></p>
+              <div class="quiz-lobby-actions">
+                <button id="btn-back-to-lobby" class="btn btn-pink">Volver al menú del Quiz</button>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div id="tab-site" class="tab-panel">
+          <div id="site-card" class="card">
+            <div class="card-head">
+              <div>
+                <h3 id="site-title-heading">Sitio interactivo de estudio</h3>
+                <span class="muted">Generado según tus fuentes seleccionadas, estilo NotebookLM</span>
+              </div>
+              <div class="filter-group">
+                <button id="btn-site-fullscreen" type="button" class="btn btn-sm btn-green" disabled>Ampliar site</button>
+                <button id="btn-site-reload" type="button" class="btn btn-sm btn-outline" disabled>Recargar vista</button>
+                <button id="btn-download-site" type="button" class="btn btn-sm btn-green" disabled>Descargar .html</button>
+                <button id="btn-regen-site" type="button" class="btn btn-sm btn-pink">Regenerar site</button>
+              </div>
+            </div>
+            <div id="site-empty" class="empty-inline">
+              Todavía no hay un sitio interactivo generado. Pulsa <strong>Generar</strong> en la herramienta <strong>Site interactivo</strong>.
+            </div>
+            <iframe
+              id="site-preview-frame"
+              class="site-preview-frame hidden"
+              title="Vista previa del sitio interactivo"
+              sandbox="allow-scripts"
+            ></iframe>
+          </div>
+        </div>
+          </div>
+
+          <aside class="studio-panel" aria-label="Herramientas de estudio">
+            <div class="studio-head">
+              <h3>Herramientas</h3>
+              <p class="muted">Estudio con tus fuentes marcadas</p>
+            </div>
+
+            <div class="studio-list">
+              <div class="studio-tool-card">
+                <div class="studio-tool-top">
+                  <strong>Mapa mental</strong>
+                  <span id="studio-badge-mindmap" class="pill">Nuevo</span>
+                </div>
+                <p class="muted">Árbol visual interactivo de conceptos.</p>
+                <div class="studio-tool-actions">
+                  <button id="btn-studio-open-mindmap" type="button" class="btn btn-sm btn-outline">Abrir</button>
+                  <button id="btn-studio-gen-mindmap" type="button" class="btn btn-sm btn-pink" data-gen>Generar</button>
+                </div>
+              </div>
+
+              <div class="studio-tool-card">
+                <div class="studio-tool-top">
+                  <strong>Tarjetas</strong>
+                  <span id="studio-badge-cards" class="pill pill-green">0</span>
+                </div>
+                <p class="muted">Flashcards con repaso de lo difícil.</p>
+                <div class="studio-tool-actions">
+                  <button id="btn-studio-open-cards" type="button" class="btn btn-sm btn-outline">Abrir</button>
+                  <button id="btn-studio-gen-cards" type="button" class="btn btn-sm btn-pink" data-gen>Generar</button>
+                </div>
+              </div>
+
+              <div class="studio-tool-card">
+                <div class="studio-tool-top">
+                  <strong>Cuestionarios</strong>
+                  <span id="studio-badge-quiz" class="pill pill-pink">0</span>
+                </div>
+                <p class="muted">Quiz tipo prueba y ronda de fallos.</p>
+                <div class="studio-tool-actions">
+                  <button id="btn-studio-open-quiz" type="button" class="btn btn-sm btn-outline">Abrir</button>
+                  <button id="btn-studio-gen-quiz" type="button" class="btn btn-sm btn-pink" data-gen>Generar</button>
+                </div>
+              </div>
+
+              <div class="studio-tool-card">
+                <div class="studio-tool-top">
+                  <strong>Resúmenes</strong>
+                  <span id="studio-badge-summary" class="pill">Nuevo</span>
+                </div>
+                <p class="muted">Puntos clave y consejos de examen.</p>
+                <div class="studio-tool-actions">
+                  <button id="btn-studio-open-summary" type="button" class="btn btn-sm btn-outline">Abrir</button>
+                  <button id="btn-studio-gen-summary" type="button" class="btn btn-sm btn-green" data-gen>Generar</button>
+                </div>
+              </div>
+
+              <div class="studio-tool-card studio-tool-highlight">
+                <div class="studio-tool-top">
+                  <strong>Sites interactivos</strong>
+                  <span id="studio-badge-site" class="pill">Nuevo</span>
+                </div>
+                <p class="muted">Mini página interactiva estilo NotebookLM.</p>
+                <div class="studio-tool-actions">
+                  <button id="btn-studio-open-site" type="button" class="btn btn-sm btn-outline">Abrir</button>
+                  <button id="btn-studio-gen-site" type="button" class="btn btn-sm btn-pink" data-gen>Generar</button>
+                </div>
+              </div>
+            </div>
+          </aside>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <div id="modal-topic" class="modal hidden" role="dialog" aria-modal="true">
+    <div class="modal-card">
+      <h3>Nuevo Tema o Prueba</h3>
+      <form id="new-topic-form" class="stack">
+        <label>
+          <span>Nombre del tema / examen</span>
+          <input id="new-topic-title" type="text" placeholder="Ej. Admisión UTA - Salud" required />
+        </label>
+        <label>
+          <span>Nota corta (opcional)</span>
+          <input id="new-topic-desc" type="text" placeholder="Ej. Biología, Química y sin calculadora" />
+        </label>
+        <div class="modal-actions">
+          <button type="button" id="btn-cancel-topic" class="btn btn-outline">Cancelar</button>
+          <button type="submit" class="btn btn-pink">Crear tema</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <div id="modal-settings" class="modal hidden" role="dialog" aria-modal="true">
+    <div class="modal-card">
+      <h3>Ajustes de Inteligencia Artificial</h3>
+      <p id="settings-provider-help" class="muted">
+        Obtén tu clave gratuita en Google AI Studio (aistudio.google.com/apikey) o en NVIDIA Build (build.nvidia.com).
+      </p>
+      <form id="settings-form" class="stack">
+        <label>
+          <span>Proveedor de IA</span>
+          <select id="settings-provider">
+            <option value="gemini">Google Gemini (aistudio.google.com)</option>
+            <option value="nvidia">NVIDIA NIM (build.nvidia.com)</option>
+          </select>
+        </label>
+        <label>
+          <span id="settings-key-label">Clave API de Gemini</span>
+          <input id="settings-api-key" type="password" placeholder="AIza..." autocomplete="off" />
+          <small id="settings-current-mask" class="muted"></small>
+        </label>
+        <div class="inline-row">
+          <button type="button" id="btn-test-key" class="btn btn-green">Probar conexión</button>
+          <span id="settings-test-status" class="muted"></span>
+        </div>
+        <label>
+          <span id="settings-model-label">Modelo Gemini</span>
+          <select id="settings-model-select">
+            <option value="gemini-2.5-flash">gemini-2.5-flash (por defecto)</option>
+          </select>
+        </label>
+        <label>
+          <span>Carpeta de materiales por materias (opcional)</span>
+          <div class="gen-inline">
+            <input id="settings-library-dir" type="text" placeholder="Por defecto: carpeta Materiales junto a la app" />
+            <button type="button" id="btn-pick-library" class="btn btn-outline hidden">Elegir...</button>
+          </div>
+          <small id="settings-library-hint" class="muted"></small>
+        </label>
+        <label>
+          <span>Repositorio GitHub para actualizaciones (opcional)</span>
+          <input id="settings-update-repo" type="text" placeholder="usuario/estudioia" autocomplete="off" />
+          <small class="muted">Formato: usuario/repositorio público en GitHub Releases</small>
+        </label>
+        <div class="modal-actions">
+          <button type="button" id="btn-cancel-settings" class="btn btn-outline">Cerrar</button>
+          <button type="submit" class="btn btn-pink">Guardar ajustes</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>

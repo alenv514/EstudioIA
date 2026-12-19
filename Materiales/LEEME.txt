@@ -1,0 +1,3 @@
+Crea aquí una carpeta por cada materia (por ejemplo "Biología BGU" o "Química") y guarda dentro tus PDFs, imágenes (.png, .jpg) o archivos de texto (.txt).
+
+Al abrir EstudioIA.exe o pulsar "Sincronizar carpeta", todas las materias y sus archivos aparecerán listos para estudiar.

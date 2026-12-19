@@ -1,0 +1,975 @@
+import base64
+import json
+from pathlib import Path
+from typing import Callable, Literal
+
+import requests
+from google import genai
+from google.genai import types
+from pydantic import BaseModel, Field
+
+INLINE_FILE_LIMIT_BYTES = 15 * 1024 * 1024
+FALLBACK_FLASH_MODEL = "gemini-2.5-flash"
+NVIDIA_BASE_URL = "https://integrate.api.nvidia.com/v1"
+FALLBACK_NVIDIA_MODEL = "nvidia/nemotron-3.5-super-vl-120b-a12b"
+NVIDIA_FAST_FALLBACKS = (
+    "nvidia/nemotron-3.5-super-vl-120b-a12b",
+    "nvidia/nemotron-3.5-lightning-30b-a3b",
+)
+MAX_MODEL_FALLBACK_ATTEMPTS = 3
+NVIDIA_MAX_TEXT_CHARS = 70000
+
+NVIDIA_EXCLUDED_TOKENS = (
+    "embed",
+    "safety",
+    "guard",
+    "detector",
+    "nvclip",
+    "translate",
+    "pii",
+    "calibration",
+    "decision",
+    "starcoder",
+    "decider",
+    "synthetic",
+    "cosmos",
+)
+
+NVIDIA_THINKING_TOGGLE_MODELS = (
+    "nemotron",
+    "qwen",
+    "glm",
+    "reasoning",
+    "step",
+    "minimax",
+    "kimi",
+)
+
+STUDY_SYSTEM_INSTRUCTION = (
+    "Eres un tutor experto de estudio que habla en español claro y didáctico. "
+    "Analizas apuntes, PDFs e imágenes proporcionadas por el estudiante. "
+    "Si las fuentes contienen apuntes o textos completos, basa tus respuestas estrictamente en ese material "
+    "e indica la referencia en source_hint. "
+    "Si las fuentes son un temario o imagen con lista de temas/reglas de examen (por ejemplo unidades, "
+    "cantidad de preguntas o 'calculadora no permitida'), desarrolla contenido educativo preciso y completo "
+    "sobre esos temas y respeta las reglas del examen indicadas."
+)
+
+
+class AIUserError(RuntimeError):
+    """Error safe to show directly to the desktop user in Spanish."""
+
+
+class StudySummaryOutput(BaseModel):
+    """Structured key-concepts summary returned by AI."""
+
+    overview: str = Field(description="Resumen general claro del tema en 1 o 2 párrafos.")
+    key_points: list[str] = Field(description="Lista de 5 a 10 puntos clave esenciales para el examen.")
+    study_tips: list[str] = Field(description="Lista de 2 a 4 consejos prácticos o errores comunes a evitar.")
+
+
+class FlashcardItem(BaseModel):
+    """Single front/back study flashcard."""
+
+    front: str = Field(description="Pregunta corta, concepto o término en el anverso de la tarjeta.")
+    back: str = Field(description="Respuesta clara y directa en el reverso.")
+    source_hint: str = Field(description="Nombre del archivo o subtema al que pertenece.")
+
+
+class FlashcardDeckOutput(BaseModel):
+    """Flashcard collection generated from study materials."""
+
+    cards: list[FlashcardItem]
+
+
+class QuizQuestionItem(BaseModel):
+    """Single exam question supporting multiple choice and short answer."""
+
+    q_type: Literal["mcq", "short"] = Field(description="'mcq' para opción múltiple o 'short' para respuesta corta.")
+    question: str = Field(description="Enunciado claro de la pregunta.")
+    options: list[str] = Field(
+        description="Lista de 4 opciones si q_type es 'mcq'; lista vacía [] si q_type es 'short'."
+    )
+    correct_answer: str = Field(
+        description="Texto exacto de la opción correcta (si es 'mcq') o respuesta modelo esperada (si es 'short')."
+    )
+    explanation: str = Field(description="Explicación didáctica de por qué es la respuesta correcta.")
+    source_hint: str = Field(description="Nombre del archivo o subtema relacionado.")
+
+
+class QuizOutput(BaseModel):
+    """Quiz question set generated from study materials."""
+
+    questions: list[QuizQuestionItem]
+
+
+class ShortAnswerEvalOutput(BaseModel):
+    """Semantic grading result for a student's short answer."""
+
+    is_correct: bool = Field(description="True si la respuesta demuestra comprensión correcta del concepto clave.")
+    feedback: str = Field(description="Retroalimentación breve y amable en español.")
+
+
+class MindMapLeaf(BaseModel):
+    """Subtopic leaf node inside a mind map branch."""
+
+    title: str = Field(description="Nombre corto del subtema (2 a 5 palabras).")
+    detail: str = Field(description="Explicación concisa para estudiar este punto (1 a 3 oraciones).")
+    keywords: list[str] = Field(description="Entre 2 y 4 palabras o términos clave relacionados.")
+
+
+class MindMapBranch(BaseModel):
+    """Primary branch radiating from the mind map center."""
+
+    title: str = Field(description="Nombre de la rama principal (2 a 5 palabras).")
+    summary: str = Field(description="Idea central de esta rama en 1 oración clara.")
+    nodes: list[MindMapLeaf] = Field(description="Entre 2 y 5 subtemas clave dentro de esta rama.")
+
+
+class MindMapOutput(BaseModel):
+    """Hierarchical mind map structured across 3 clear levels."""
+
+    center_topic: str = Field(description="Título central del mapa mental.")
+    center_summary: str = Field(description="Síntesis general de 1 o 2 líneas.")
+    branches: list[MindMapBranch] = Field(description="Entre 3 y 6 ramas principales que cubran todo el material.")
+
+
+class InteractiveSiteOutput(BaseModel):
+    """Self-contained interactive HTML study page generated from sources."""
+
+    title: str = Field(description="Título corto del sitio interactivo de estudio.")
+    html_content: str = Field(
+        description="Documento HTML5 completo (<!DOCTYPE html>...) autocontenido con <style> y <script> internos."
+    )
+
+
+def _default_client_factory(api_key: str):
+    return genai.Client(api_key=api_key)
+
+
+def _default_nvidia_requester(method: str, url: str, headers=None, json_body=None, timeout: int = 60):
+    return requests.request(method, url, headers=headers, json=json_body, timeout=timeout)
+
+
+def _resolve_provider(api_key: str, provider: str = "") -> str:
+    cleaned = (provider or "").strip().lower()
+    if cleaned in {"gemini", "nvidia"}:
+        return cleaned
+    return "nvidia" if (api_key or "").strip().startswith("nvapi-") else "gemini"
+
+
+def _normalize_model_name(name: str) -> str:
+    return name.removeprefix("models/").strip()
+
+
+def _model_rank(model_name: str) -> tuple[int, int, str]:
+    lower = model_name.lower()
+    is_flash = 0 if "flash" in lower else 1
+    is_lite_or_preview = 1 if ("lite" in lower or "preview" in lower or "exp" in lower) else 0
+    return (is_flash, is_lite_or_preview, lower)
+
+
+def _nvidia_model_rank(model_name: str) -> tuple[int, str]:
+    lower = model_name.lower()
+    if "nemotron-3.5-super-vl" in lower:
+        return (0, lower)
+    if "nemotron-3.5-lightning" in lower:
+        return (1, lower)
+    if "nemotron-3" in lower:
+        return (2, lower)
+    if any(tok in lower for tok in ("llama", "mistral", "gemma")):
+        return (3, lower)
+    if "qwen" in lower:
+        return (4, lower)
+    return (5, lower)
+
+
+def pick_default_model(models: list[str], provider: str = "gemini") -> str:
+    """Pick the best default model from discovered models."""
+    if models:
+        return models[0]
+    return FALLBACK_NVIDIA_MODEL if provider == "nvidia" else FALLBACK_FLASH_MODEL
+
+
+def _translate_ai_error(exc: Exception, provider: str = "gemini") -> AIUserError:
+    msg = str(exc).lower()
+    label = "NVIDIA" if provider == "nvidia" else "Gemini"
+    if any(tok in msg for tok in ("api_key", "api key", "401", "403", "unauthenticated", "permission_denied", "unauthorized")):
+        return AIUserError(f"La clave de {label} no es válida o no tiene permisos. Revísala en Ajustes.")
+    if any(tok in msg for tok in ("429", "resource_exhausted", "quota", "rate limit", "too many requests")):
+        return AIUserError(f"Se alcanzó el límite temporal de {label}. Espera un minuto e intenta de nuevo.")
+    if any(tok in msg for tok in ("timeout", "timed out")):
+        return AIUserError(f"El modelo de {label} tardó demasiado en responder. Intenta de nuevo o prueba otro modelo.")
+    if any(tok in msg for tok in ("connection", "connect", "dns", "network")):
+        return AIUserError(f"No se pudo conectar con {label}. Verifica tu internet.")
+    if "safety screening" in msg:
+        return AIUserError(
+            "El servidor de NVIDIA no pudo procesar imágenes en este momento. Desmarca las imágenes (deja solo PDFs o textos) o usa Gemini."
+        )
+    if "not found" in msg or "404" in msg:
+        return AIUserError(f"El modelo de {label} configurado no está disponible. Elige otro en Ajustes.")
+    return AIUserError(f"No se pudo completar la generación con {label}. Intenta de nuevo en unos momentos.")
+
+
+def _is_retryable_failure(exc: Exception) -> bool:
+    msg = str(exc).lower()
+    if any(
+        stop_tok in msg
+        for stop_tok in (
+            "safety screening",
+            "no pudo procesar imágenes",
+            "no admite imágenes",
+            "no contiene texto extraíble",
+            "primero agrega al menos",
+            "primero configura tu clave",
+            "no es válida",
+            "no tiene permisos",
+            "verifica tu internet",
+            "api_key",
+            "api key",
+            "401",
+            "403",
+            "unauthenticated",
+            "permission_denied",
+            "unauthorized",
+        )
+    ):
+        return False
+    if any(tok in msg for tok in ("timeout", "timed out")):
+        return True
+    if any(tok in msg for tok in ("connection", "connect", "dns", "network")):
+        return False
+    return any(
+        tok in msg
+        for tok in (
+            "429",
+            "límite temporal",
+            "resource_exhausted",
+            "quota",
+            "rate limit",
+            "too many requests",
+            "404",
+            "not found",
+            "no está habilitado",
+            "no está disponible",
+            "(408)",
+            "(500)",
+            "(502)",
+            "(503)",
+            "(504)",
+            "500",
+            "502",
+            "503",
+            "504",
+            "unavailable",
+            "overloaded",
+            "internal",
+            "respuesta incompleta o no válida",
+            "validation error",
+            "json",
+        )
+    )
+
+
+def _execute_with_model_fallback(
+    primary_model: str,
+    discover_models: Callable[[], list[str]],
+    run_attempt: Callable[[str], object],
+    provider: str,
+    fallback_used: list[str] | None = None,
+):
+    tried: list[str] = []
+    candidates: list[str] = [primary_model]
+    discovered_loaded = False
+    last_error: AIUserError | None = None
+
+    while candidates and len(tried) < MAX_MODEL_FALLBACK_ATTEMPTS:
+        model = candidates.pop(0)
+        if not model or model in tried:
+            continue
+        tried.append(model)
+        try:
+            result = run_attempt(model)
+            if fallback_used is not None and len(tried) > 1:
+                fallback_used.append(model)
+            return result
+        except Exception as exc:
+            retryable = _is_retryable_failure(exc)
+            translated = exc if isinstance(exc, AIUserError) else _translate_ai_error(exc, provider)
+            last_error = translated
+            if not retryable:
+                raise translated from exc
+            if not discovered_loaded:
+                discovered_loaded = True
+                try:
+                    extra = discover_models()
+                except Exception:
+                    extra = []
+                for m in extra:
+                    if m and m not in tried and m not in candidates:
+                        candidates.append(m)
+
+    if last_error is not None:
+        raise last_error
+    label = "NVIDIA" if provider == "nvidia" else "Gemini"
+    raise AIUserError(f"No se pudo completar la generación con {label}.")
+
+
+def _translate_nvidia_http_status(status_code: int, body_text: str) -> AIUserError:
+    lower = (body_text or "").lower()
+    if status_code in (401, 403):
+        return AIUserError("La clave de NVIDIA no es válida o no tiene permisos. Revísala en Ajustes.")
+    if status_code == 429:
+        return AIUserError("Se alcanzó el límite temporal de NVIDIA (~40 peticiones/min). Espera un minuto e intenta de nuevo.")
+    if "safety screening" in lower:
+        return AIUserError(
+            "El servidor de NVIDIA no pudo procesar imágenes en este momento. Desmarca las imágenes (deja solo PDFs o textos) o usa Gemini."
+        )
+    if status_code == 404:
+        return AIUserError(
+            "El modelo de NVIDIA seleccionado no está habilitado para tu cuenta. Prueba con 'nvidia/nemotron-3.5-super-vl-120b-a12b' o detecta modelos en Ajustes."
+        )
+    return AIUserError(f"NVIDIA devolvió un error ({status_code}). Intenta de nuevo o prueba otro modelo en Ajustes.")
+
+
+def _require_key(api_key: str, provider: str) -> str:
+    clean_key = (api_key or "").strip()
+    if not clean_key:
+        label = "NVIDIA" if provider == "nvidia" else "Gemini"
+        raise AIUserError(f"Primero configura tu clave de {label} en Ajustes.")
+    return clean_key
+
+
+def _parse_json_with_schema(raw_text: str, schema):
+    text = (raw_text or "").strip()
+    if text.startswith("```"):
+        lines = text.splitlines()
+        if lines and lines[0].startswith("```"):
+            lines = lines[1:]
+        if lines and lines[-1].strip() == "```":
+            lines = lines[:-1]
+        text = "\n".join(lines).strip()
+    try:
+        return schema.model_validate_json(text)
+    except Exception:
+        start = text.find("{")
+        end = text.rfind("}")
+        if start != -1 and end > start:
+            return schema.model_validate_json(text[start : end + 1])
+        raise
+
+
+def _nvidia_list_models(api_key: str, requester: Callable | None = None) -> list[str]:
+    clean_key = _require_key(api_key, "nvidia")
+    req = requester or _default_nvidia_requester
+    try:
+        resp = req(
+            "GET",
+            f"{NVIDIA_BASE_URL}/models",
+            headers={"Authorization": f"Bearer {clean_key}"},
+            timeout=20,
+        )
+    except Exception as exc:
+        raise _translate_ai_error(exc, "nvidia") from exc
+
+    if not resp.ok:
+        raise _translate_nvidia_http_status(resp.status_code, getattr(resp, "text", ""))
+
+    raw_items = resp.json().get("data", [])
+    candidates = [
+        str(item["id"]).strip()
+        for item in raw_items
+        if isinstance(item, dict)
+        and item.get("id")
+        and not any(bad in str(item["id"]).lower() for bad in NVIDIA_EXCLUDED_TOKENS)
+    ]
+    unique_sorted = sorted(set(candidates), key=_nvidia_model_rank)
+    if not unique_sorted:
+        raise AIUserError("La clave de NVIDIA respondió, pero no se encontraron modelos de chat disponibles.")
+    return unique_sorted
+
+
+def _gemini_list_models(client) -> list[str]:
+    try:
+        raw_models = list(client.models.list())
+    except Exception as exc:
+        raise _translate_ai_error(exc, "gemini") from exc
+
+    excluded = ("embedding", "imagen", "veo", "tts", "aqa", "robotics")
+    candidates: list[str] = []
+    for item in raw_models:
+        name = _normalize_model_name(getattr(item, "name", ""))
+        if not name or "gemini" not in name.lower():
+            continue
+        if any(bad in name.lower() for bad in excluded):
+            continue
+        actions = getattr(item, "supported_actions", None)
+        if actions is not None and "generateContent" not in actions:
+            continue
+        candidates.append(name)
+
+    unique_sorted = sorted(set(candidates), key=_model_rank)
+    if not unique_sorted:
+        raise AIUserError("La clave respondió, pero no se encontraron modelos Gemini compatibles.")
+    return unique_sorted
+
+
+def validate_api_key_and_list_models(
+    api_key: str,
+    provider: str = "",
+    client_factory: Callable | None = None,
+    nvidia_requester: Callable | None = None,
+) -> list[str]:
+    """Verify an API key and return available chat/study models sorted by preference."""
+    resolved = _resolve_provider(api_key, provider)
+    if resolved == "nvidia":
+        return _nvidia_list_models(api_key, requester=nvidia_requester)
+
+    clean_key = _require_key(api_key, "gemini")
+    client = (client_factory or _default_client_factory)(clean_key)
+    return _gemini_list_models(client)
+
+
+def _build_source_contents(client, sources: list[dict], prompt_text: str) -> tuple[list, list[str]]:
+    if not sources:
+        raise AIUserError("Primero agrega al menos un texto, PDF o imagen al tema.")
+
+    contents: list = []
+    uploaded_names: list[str] = []
+    inline_bytes_used = 0
+
+    for src in sources:
+        filename = src.get("filename", "material")
+        kind = src.get("kind", "text")
+        stored_path = src.get("stored_path")
+        extracted_text = (src.get("extracted_text") or "").strip()
+        mime_type = src.get("mime_type") or "application/octet-stream"
+
+        if kind == "text":
+            if extracted_text:
+                contents.append(f"--- FUENTE DE TEXTO: {filename} ---\n{extracted_text}")
+            continue
+
+        file_obj = Path(stored_path) if stored_path else None
+        if file_obj and file_obj.is_file():
+            file_size = file_obj.stat().st_size
+            if inline_bytes_used + file_size <= INLINE_FILE_LIMIT_BYTES:
+                raw_bytes = file_obj.read_bytes()
+                inline_bytes_used += file_size
+                contents.append(f"--- FUENTE ARCHIVO ({kind}): {filename} ---")
+                contents.append(types.Part.from_bytes(data=raw_bytes, mime_type=mime_type))
+                if extracted_text and kind == "pdf":
+                    contents.append(f"Texto extraído de apoyo ({filename}):\n{extracted_text[:12000]}")
+            else:
+                with open(file_obj, "rb") as fh:
+                    uploaded = client.files.upload(
+                        file=fh,
+                        config={"mime_type": mime_type, "display_name": filename},
+                    )
+                uploaded_names.append(uploaded.name)
+                contents.append(f"--- FUENTE ARCHIVO GRANDE ({kind}): {filename} ---")
+                contents.append(uploaded)
+        elif extracted_text:
+            contents.append(f"--- FUENTE RECUPERADA ({filename}) ---\n{extracted_text}")
+
+    if not contents:
+        raise AIUserError("Las fuentes del tema están vacías o ya no están disponibles.")
+
+    contents.append(prompt_text)
+    return contents, uploaded_names
+
+
+def _cleanup_uploaded_files(client, uploaded_names: list[str]) -> None:
+    for name in uploaded_names:
+        try:
+            client.files.delete(name=name)
+        except Exception:
+            pass
+
+
+def _generate_with_gemini_client(client, model_name: str, contents: list, schema, temperature: float):
+    chosen_model = _normalize_model_name(model_name) or FALLBACK_FLASH_MODEL
+    response = client.models.generate_content(
+        model=chosen_model,
+        contents=contents,
+        config=types.GenerateContentConfig(
+            system_instruction=STUDY_SYSTEM_INSTRUCTION,
+            response_mime_type="application/json",
+            response_schema=schema,
+            temperature=temperature,
+        ),
+    )
+    return _parse_json_with_schema(response.text, schema)
+
+
+def _schema_node_example(node: dict, defs: dict, fallback_desc: str = ""):
+    if "$ref" in node:
+        ref_name = node["$ref"].split("/")[-1]
+        return _schema_node_example(defs.get(ref_name, {}), defs, node.get("description") or fallback_desc)
+    if "anyOf" in node:
+        for opt in node["anyOf"]:
+            if opt.get("type") != "null":
+                return _schema_node_example(opt, defs, node.get("description") or fallback_desc)
+    node_type = node.get("type")
+    if node_type == "object":
+        props = node.get("properties", {})
+        return {k: _schema_node_example(v, defs, v.get("description", "")) for k, v in props.items()}
+    if node_type == "array":
+        desc = node.get("description") or fallback_desc
+        return [_schema_node_example(node.get("items", {}), defs, desc)]
+    if node_type == "boolean":
+        return True
+    if node_type in ("integer", "number"):
+        return 1
+    if "enum" in node and node["enum"]:
+        choices = " o ".join(str(x) for x in node["enum"])
+        desc = node.get("description") or fallback_desc
+        return f"<{choices}: {desc}>" if desc else choices
+    return f"<{node.get('description') or fallback_desc or 'texto'}>"
+
+
+def _schema_prompt_hint(schema) -> str:
+    raw = schema.model_json_schema()
+    example = _schema_node_example(raw, raw.get("$defs", {}))
+    return (
+        "\n\nResponde ÚNICAMENTE con un objeto JSON válido con contenido real en español "
+        "(NO devuelvas metadatos de esquema como 'properties' o 'type'). "
+        f"Sigue exactamente esta estructura:\n{json.dumps(example, ensure_ascii=False, indent=2)}"
+    )
+
+
+def _nvidia_build_user_content(sources: list[dict] | None, prompt_text: str, schema, model_name: str):
+    schema_hint = _schema_prompt_hint(schema)
+    if sources is None:
+        return prompt_text + schema_hint
+    if not sources:
+        raise AIUserError("Primero agrega al menos un texto, PDF o imagen al tema.")
+
+    text_blocks: list[str] = []
+    image_parts: list[dict] = []
+    remaining_chars = NVIDIA_MAX_TEXT_CHARS
+
+    for src in sources:
+        filename = src.get("filename", "material")
+        kind = src.get("kind", "text")
+        stored_path = src.get("stored_path")
+        extracted_text = (src.get("extracted_text") or "").strip()
+        mime_type = src.get("mime_type") or "image/png"
+
+        if kind == "image":
+            lower_m = model_name.lower()
+            if not any(tok in lower_m for tok in ("vl", "vision", "omni")):
+                raise AIUserError(
+                    "El modelo de NVIDIA seleccionado no admite imágenes. Desmarca las imágenes o usa Gemini."
+                )
+            file_obj = Path(stored_path) if stored_path else None
+            if file_obj and file_obj.is_file():
+                b64 = base64.b64encode(file_obj.read_bytes()).decode("ascii")
+                image_parts.append({"type": "text", "text": f"Imagen de estudio: {filename}"})
+                image_parts.append({"type": "image_url", "image_url": {"url": f"data:{mime_type};base64,{b64}"}})
+            continue
+
+        if not extracted_text:
+            if kind == "pdf":
+                raise AIUserError(
+                    f"El PDF '{filename}' no contiene texto extraíble (parece escaneado). "
+                    "Con NVIDIA usa PDFs con texto o cambia a Gemini."
+                )
+            continue
+
+        if remaining_chars <= 0:
+            continue
+        snippet = extracted_text[:remaining_chars]
+        remaining_chars -= len(snippet)
+        text_blocks.append(f"--- FUENTE ({filename}) ---\n{snippet}")
+
+    if not text_blocks and not image_parts:
+        raise AIUserError("Las fuentes seleccionadas no contienen texto ni imágenes disponibles.")
+
+    combined_text = "\n\n".join(text_blocks) + f"\n\n{prompt_text}{schema_hint}"
+    if image_parts:
+        return [{"type": "text", "text": combined_text}, *image_parts]
+    return combined_text
+
+
+def _nvidia_generate_single_model(
+    clean_key: str,
+    chosen_model: str,
+    sources: list[dict] | None,
+    prompt_text: str,
+    schema,
+    temperature: float,
+    requester: Callable | None,
+):
+    user_content = _nvidia_build_user_content(sources, prompt_text, schema, chosen_model)
+    req = requester or _default_nvidia_requester
+    payload = {
+        "model": chosen_model,
+        "messages": [
+            {"role": "system", "content": STUDY_SYSTEM_INSTRUCTION},
+            {"role": "user", "content": user_content},
+        ],
+        "response_format": {"type": "json_object"},
+        "temperature": temperature,
+        "max_tokens": 8192,
+    }
+    if any(tok in chosen_model.lower() for tok in NVIDIA_THINKING_TOGGLE_MODELS):
+        payload["chat_template_kwargs"] = {"enable_thinking": False}
+    try:
+        resp = req(
+            "POST",
+            f"{NVIDIA_BASE_URL}/chat/completions",
+            headers={"Authorization": f"Bearer {clean_key}", "Content-Type": "application/json"},
+            json_body=payload,
+            timeout=150,
+        )
+    except Exception as exc:
+        raise _translate_ai_error(exc, "nvidia") from exc
+
+    if not resp.ok:
+        raise _translate_nvidia_http_status(resp.status_code, getattr(resp, "text", ""))
+
+    try:
+        raw_content = resp.json()["choices"][0]["message"].get("content") or ""
+        return _parse_json_with_schema(raw_content, schema)
+    except Exception as exc:
+        raise AIUserError(
+            "El modelo de NVIDIA devolvió una respuesta incompleta o no válida. Intenta de nuevo o prueba otro modelo en Ajustes."
+        ) from exc
+
+
+def _nvidia_generate_structured(
+    api_key: str,
+    model_name: str,
+    sources: list[dict] | None,
+    prompt_text: str,
+    schema,
+    temperature: float,
+    requester: Callable | None,
+    fallback_used: list[str] | None = None,
+):
+    clean_key = _require_key(api_key, "nvidia")
+    chosen_model = (model_name or "").strip() or FALLBACK_NVIDIA_MODEL
+
+    def discover_nvidia() -> list[str]:
+        try:
+            models = _nvidia_list_models(clean_key, requester=requester)
+        except Exception:
+            models = []
+        for fast in NVIDIA_FAST_FALLBACKS:
+            if fast not in models:
+                models.append(fast)
+        return models
+
+    return _execute_with_model_fallback(
+        primary_model=chosen_model,
+        discover_models=discover_nvidia,
+        run_attempt=lambda m: _nvidia_generate_single_model(
+            clean_key, m, sources, prompt_text, schema, temperature, requester
+        ),
+        provider="nvidia",
+        fallback_used=fallback_used,
+    )
+
+
+def _gemini_generate_with_fallback(
+    client,
+    model_name: str,
+    contents: list,
+    schema,
+    temperature: float,
+    fallback_used: list[str] | None = None,
+):
+    chosen_model = _normalize_model_name(model_name) or FALLBACK_FLASH_MODEL
+
+    def discover_gemini() -> list[str]:
+        try:
+            return _gemini_list_models(client)
+        except Exception:
+            return []
+
+    return _execute_with_model_fallback(
+        primary_model=chosen_model,
+        discover_models=discover_gemini,
+        run_attempt=lambda m: _generate_with_gemini_client(client, m, contents, schema, temperature),
+        provider="gemini",
+        fallback_used=fallback_used,
+    )
+
+
+def _run_topic_generation(
+    api_key: str,
+    model_name: str,
+    sources: list[dict],
+    prompt_text: str,
+    schema,
+    temperature: float,
+    provider: str = "",
+    client_factory: Callable | None = None,
+    nvidia_requester: Callable | None = None,
+    fallback_used: list[str] | None = None,
+):
+    resolved = _resolve_provider(api_key, provider)
+    if resolved == "nvidia":
+        return _nvidia_generate_structured(
+            api_key, model_name, sources, prompt_text, schema, temperature, nvidia_requester, fallback_used=fallback_used
+        )
+
+    clean_key = _require_key(api_key, "gemini")
+    client = (client_factory or _default_client_factory)(clean_key)
+    uploaded_names: list[str] = []
+    try:
+        contents, uploaded_names = _build_source_contents(client, sources, prompt_text)
+        return _gemini_generate_with_fallback(
+            client, model_name, contents, schema, temperature, fallback_used=fallback_used
+        )
+    except AIUserError:
+        raise
+    except Exception as exc:
+        raise _translate_ai_error(exc, "gemini") from exc
+    finally:
+        _cleanup_uploaded_files(client, uploaded_names)
+
+
+def generate_summary(
+    api_key: str,
+    model_name: str,
+    topic_title: str,
+    sources: list[dict],
+    provider: str = "",
+    client_factory: Callable | None = None,
+    nvidia_requester: Callable | None = None,
+    fallback_used: list[str] | None = None,
+) -> StudySummaryOutput:
+    """Generate a structured summary and study tips for the topic sources."""
+    prompt = (
+        f"Tema de estudio: '{topic_title}'. "
+        "Genera un resumen clave bien organizado para preparar una prueba: "
+        "una visión general clara, entre 5 y 10 puntos clave esenciales y 2 a 4 consejos de estudio."
+    )
+    return _run_topic_generation(
+        api_key,
+        model_name,
+        sources,
+        prompt,
+        StudySummaryOutput,
+        0.2,
+        provider,
+        client_factory,
+        nvidia_requester,
+        fallback_used=fallback_used,
+    )
+
+
+def generate_flashcards(
+    api_key: str,
+    model_name: str,
+    topic_title: str,
+    sources: list[dict],
+    count: int = 12,
+    provider: str = "",
+    client_factory: Callable | None = None,
+    nvidia_requester: Callable | None = None,
+    fallback_used: list[str] | None = None,
+) -> list[FlashcardItem]:
+    """Generate front/back flashcards from the topic sources."""
+    safe_count = max(3, min(count, 30))
+    prompt = (
+        f"Tema de estudio: '{topic_title}'. "
+        f"Crea exactamente {safe_count} tarjetas de estudio (flashcards) útiles para memorizar y comprender "
+        "conceptos clave, fórmulas, definiciones o procesos importantes para una prueba."
+    )
+    result = _run_topic_generation(
+        api_key,
+        model_name,
+        sources,
+        prompt,
+        FlashcardDeckOutput,
+        0.3,
+        provider,
+        client_factory,
+        nvidia_requester,
+        fallback_used=fallback_used,
+    )
+    return result.cards
+
+
+def generate_quiz(
+    api_key: str,
+    model_name: str,
+    topic_title: str,
+    sources: list[dict],
+    count: int = 10,
+    include_short: bool = True,
+    provider: str = "",
+    client_factory: Callable | None = None,
+    nvidia_requester: Callable | None = None,
+    fallback_used: list[str] | None = None,
+) -> list[QuizQuestionItem]:
+    """Generate a practice quiz from the topic sources."""
+    safe_count = max(3, min(count, 25))
+    mix_rule = (
+        "Mezcla preguntas de opción múltiple ('mcq' con 4 opciones claras) y 2 o 3 preguntas de respuesta corta ('short')."
+        if include_short
+        else "Todas las preguntas deben ser de opción múltiple ('mcq') con 4 opciones claras."
+    )
+    prompt = (
+        f"Tema de estudio: '{topic_title}'. "
+        f"Genera {safe_count} preguntas tipo prueba de nivel examen. {mix_rule} "
+        "Asegúrate de que en 'mcq', correct_answer coincida exactamente con una de las 4 opciones."
+    )
+    result = _run_topic_generation(
+        api_key,
+        model_name,
+        sources,
+        prompt,
+        QuizOutput,
+        0.3,
+        provider,
+        client_factory,
+        nvidia_requester,
+        fallback_used=fallback_used,
+    )
+    normalized: list[QuizQuestionItem] = []
+    for q in result.questions:
+        if q.q_type == "mcq":
+            if len(q.options) < 2:
+                q.q_type = "short"
+                q.options = []
+            elif q.correct_answer not in q.options:
+                q.options = [q.correct_answer, *[o for o in q.options[:3] if o != q.correct_answer]]
+        else:
+            q.options = []
+        normalized.append(q)
+    return normalized
+
+
+def evaluate_short_answer(
+    api_key: str,
+    model_name: str,
+    question: str,
+    expected_answer: str,
+    user_answer: str,
+    provider: str = "",
+    client_factory: Callable | None = None,
+    nvidia_requester: Callable | None = None,
+    fallback_used: list[str] | None = None,
+) -> ShortAnswerEvalOutput:
+    """Evaluate a student's short answer against the expected concept."""
+    clean_answer = (user_answer or "").strip()
+    if not clean_answer:
+        return ShortAnswerEvalOutput(
+            is_correct=False,
+            feedback=f"No escribiste respuesta. Respuesta esperada: {expected_answer}",
+        )
+    prompt = (
+        f"Pregunta: {question}\n"
+        f"Respuesta esperada de referencia: {expected_answer}\n"
+        f"Respuesta del estudiante: {clean_answer}\n\n"
+        "Evalúa si el estudiante captó la idea correcta aunque use otras palabras. "
+        "Sé justo pero exigente con conceptos clave."
+    )
+    resolved = _resolve_provider(api_key, provider)
+    if resolved == "nvidia":
+        return _nvidia_generate_structured(
+            api_key,
+            model_name,
+            None,
+            prompt,
+            ShortAnswerEvalOutput,
+            0.1,
+            nvidia_requester,
+            fallback_used=fallback_used,
+        )
+
+    clean_key = _require_key(api_key, "gemini")
+    client = (client_factory or _default_client_factory)(clean_key)
+    try:
+        return _gemini_generate_with_fallback(
+            client, model_name, [prompt], ShortAnswerEvalOutput, 0.1, fallback_used=fallback_used
+        )
+    except AIUserError:
+        raise
+    except Exception as exc:
+        raise _translate_ai_error(exc, "gemini") from exc
+
+
+def generate_mind_map(
+    api_key: str,
+    model_name: str,
+    topic_title: str,
+    sources: list[dict],
+    provider: str = "",
+    client_factory: Callable | None = None,
+    nvidia_requester: Callable | None = None,
+    fallback_used: list[str] | None = None,
+) -> MindMapOutput:
+    """Generate a structured 3-level mind map from the selected study sources."""
+    prompt = (
+        f"Tema de estudio: '{topic_title}'. "
+        "Construye un mapa mental jerárquico claro para estudiar una prueba: "
+        "define el nodo central, entre 3 y 6 ramas principales y 2 a 5 subtemas por rama con explicación corta "
+        "y palabras clave relevantes."
+    )
+    return _run_topic_generation(
+        api_key,
+        model_name,
+        sources,
+        prompt,
+        MindMapOutput,
+        0.25,
+        provider,
+        client_factory,
+        nvidia_requester,
+        fallback_used=fallback_used,
+    )
+
+
+def _strip_code_fences(raw_html: str) -> str:
+    text = (raw_html or "").strip()
+    if text.startswith("```"):
+        lines = text.splitlines()
+        if lines and lines[0].startswith("```"):
+            lines = lines[1:]
+        if lines and lines[-1].strip() == "```":
+            lines = lines[:-1]
+        text = "\n".join(lines).strip()
+    if "<html" not in text.lower():
+        return f"<!DOCTYPE html><html lang='es'><head><meta charset='UTF-8'></head><body>{text}</body></html>"
+    return text
+
+
+def generate_interactive_site(
+    api_key: str,
+    model_name: str,
+    topic_title: str,
+    sources: list[dict],
+    provider: str = "",
+    client_factory: Callable | None = None,
+    nvidia_requester: Callable | None = None,
+    fallback_used: list[str] | None = None,
+) -> InteractiveSiteOutput:
+    """Generate a self-contained interactive study site in pink, white, and green."""
+    prompt = (
+        f"Tema de estudio: '{topic_title}'. "
+        "Crea una mini página web educativa e interactiva (estilo guía interactiva de NotebookLM) en español, "
+        "100% autocontenida en un solo documento HTML5 (sin enlaces externos ni CDNs, todo CSS y JS dentro de la página). "
+        "Usa una paleta visual limpia en Rosado (#db2777 / #fce7f3), Blanco (#ffffff / #fff8fa) y Verde (#16a34a / #dcfce7). "
+        "Incluye secciones claras según las fuentes: pestañas o filtros por subtema, tarjetas desplegables (acordeones) "
+        "para definiciones/procesos, una tabla comparativa o pasos visuales y 3 a 5 mini preguntas interactivas de autoevaluación "
+        "con retroalimentación inmediata en JavaScript. No uses alert() ni prompt()."
+    )
+    result = _run_topic_generation(
+        api_key,
+        model_name,
+        sources,
+        prompt,
+        InteractiveSiteOutput,
+        0.35,
+        provider,
+        client_factory,
+        nvidia_requester,
+        fallback_used=fallback_used,
+    )
+    result.html_content = _strip_code_fences(result.html_content)
+    return result

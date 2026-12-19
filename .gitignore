@@ -1,0 +1,14 @@
+.venv/
+__pycache__/
+*.py[cod]
+build/
+dist/
+release/
+*.db
+*.sqlite3
+config.json
+preset_config.json
+.superpowers/
+.pytest_cache/
+Materiales/*
+!Materiales/LEEME.txt
