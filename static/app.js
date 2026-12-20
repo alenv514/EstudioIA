@@ -109,9 +109,27 @@ function setLoading(active, label = `Procesando con ${providerLabel()}...`) {
     });
 }
 
+function getSavedProviderInfo(provider) {
+  const entry = state.settings.providers?.[provider];
+  if (entry) return entry;
+  if (state.settings.configured && (state.settings.provider || "gemini") === provider) {
+    return {
+      configured: true,
+      api_key_masked: state.settings.api_key_masked,
+      model_name: state.settings.model_name,
+    };
+  }
+  return { configured: false, api_key_masked: "", model_name: "" };
+}
+
 function applyProviderFormMeta(provider, preferredModel = "") {
   const key = PROVIDER_META[provider] ? provider : "gemini";
   const meta = PROVIDER_META[key];
+  const savedInfo = getSavedProviderInfo(key);
+  const otherKey = key === "gemini" ? "nvidia" : "gemini";
+  const otherInfo = getSavedProviderInfo(otherKey);
+  const otherMeta = PROVIDER_META[otherKey];
+
   $("settings-provider").value = key;
   $("settings-provider-help").textContent = meta.help;
   $("settings-key-label").textContent = meta.keyLabel;
@@ -119,7 +137,7 @@ function applyProviderFormMeta(provider, preferredModel = "") {
   $("settings-api-key").placeholder = meta.placeholder;
 
   const sel = $("settings-model-select");
-  const modelToUse = (preferredModel || meta.defaultModel).trim();
+  const modelToUse = (preferredModel || savedInfo.model_name || meta.defaultModel).trim();
   const matchesCurrentList = Array.from(sel.options).some((o) => o.value === modelToUse);
   if (!matchesCurrentList) {
     sel.replaceChildren();
@@ -134,12 +152,15 @@ function applyProviderFormMeta(provider, preferredModel = "") {
   sel.value = modelToUse;
 
   const maskEl = $("settings-current-mask");
-  if (!state.settings.configured) {
-    maskEl.textContent = "Aún no hay una clave guardada.";
-  } else if ((state.settings.provider || "gemini") === key) {
-    maskEl.textContent = `Clave guardada (${meta.name}): ${state.settings.api_key_masked} (deja vacío para mantenerla)`;
+  if (savedInfo.configured) {
+    const backupText = otherInfo.configured
+      ? ` Respaldo automático activo con ${otherMeta.name} (${otherInfo.api_key_masked}) si se agota la cuota.`
+      : "";
+    maskEl.textContent = `Clave guardada (${meta.name}): ${savedInfo.api_key_masked} (deja vacío para mantenerla).${backupText}`;
+  } else if (otherInfo.configured) {
+    maskEl.textContent = `Aún no hay clave guardada de ${meta.name}. Pega una aquí para usarla (tu clave de ${otherMeta.name} ${otherInfo.api_key_masked} se mantendrá guardada como respaldo).`;
   } else {
-    maskEl.textContent = `Actualmente usas ${providerLabel(state.settings.provider)}. Pega una clave de ${meta.name} para cambiar de proveedor.`;
+    maskEl.textContent = "Aún no hay una clave guardada.";
   }
 }
 
@@ -149,7 +170,10 @@ function renderSettingsUI() {
   if (state.settings.configured) {
     const pName = providerLabel();
     const fallbackModel = (PROVIDER_META[state.settings.provider] || PROVIDER_META.gemini).defaultModel;
-    pill.textContent = `${pName} listo (${state.settings.model_name || fallbackModel})`;
+    const otherKey = (state.settings.provider || "gemini") === "gemini" ? "nvidia" : "gemini";
+    const hasBackup = getSavedProviderInfo(otherKey).configured;
+    const backupTag = hasBackup ? ` + respaldo ${providerLabel(otherKey)}` : "";
+    pill.textContent = `${pName} listo (${state.settings.model_name || fallbackModel})${backupTag}`;
     pill.className = "status-pill status-ok";
     banner.classList.add("hidden");
   } else {
@@ -1159,7 +1183,7 @@ function wireEvents() {
   $("settings-provider").addEventListener("change", () => {
     const chosen = $("settings-provider").value;
     $("settings-test-status").textContent = "";
-    const keepModel = chosen === (state.settings.provider || "gemini") ? state.settings.model_name : "";
+    const keepModel = getSavedProviderInfo(chosen).model_name || "";
     $("settings-model-select").replaceChildren();
     applyProviderFormMeta(chosen, keepModel);
   });
@@ -1170,14 +1194,14 @@ function wireEvents() {
     if (detected && $("settings-provider").value !== detected) {
       $("settings-test-status").textContent = "";
       $("settings-model-select").replaceChildren();
-      applyProviderFormMeta(detected, detected === state.settings.provider ? state.settings.model_name : "");
+      applyProviderFormMeta(detected, getSavedProviderInfo(detected).model_name || "");
     }
   });
 
   $("btn-test-key").addEventListener("click", async () => {
     const chosenProvider = $("settings-provider").value;
     const rawKey = $("settings-api-key").value.trim();
-    if (state.settings.configured && chosenProvider !== (state.settings.provider || "gemini") && !rawKey) {
+    if (!getSavedProviderInfo(chosenProvider).configured && !rawKey) {
       $("settings-test-status").textContent = `Pega tu clave de ${providerLabel(chosenProvider)} para probarla.`;
       return;
     }
@@ -1219,7 +1243,7 @@ function wireEvents() {
     e.preventDefault();
     const chosenProvider = $("settings-provider").value;
     const rawKey = $("settings-api-key").value.trim();
-    if (state.settings.configured && chosenProvider !== (state.settings.provider || "gemini") && !rawKey) {
+    if (state.settings.configured && !getSavedProviderInfo(chosenProvider).configured && !rawKey) {
       showToast(`Pega una clave de ${providerLabel(chosenProvider)} para cambiar de proveedor.`, "error");
       return;
     }

@@ -230,10 +230,10 @@ def pick_default_model(models: list[str], provider: str = "gemini") -> str:
 def _translate_ai_error(exc: Exception, provider: str = "gemini") -> AIUserError:
     msg = str(exc).lower()
     label = "NVIDIA" if provider == "nvidia" else "Gemini"
-    if any(tok in msg for tok in ("api_key", "api key", "401", "403", "unauthenticated", "permission_denied", "unauthorized")):
-        return AIUserError(f"La clave de {label} no es válida o no tiene permisos. Revísala en Ajustes.")
     if any(tok in msg for tok in ("429", "resource_exhausted", "quota", "rate limit", "too many requests")):
         return AIUserError(f"Se alcanzó el límite temporal de {label}. Espera un minuto e intenta de nuevo.")
+    if any(tok in msg for tok in ("api_key", "api key", "401", "403", "unauthenticated", "permission_denied", "unauthorized")):
+        return AIUserError(f"La clave de {label} no es válida o no tiene permisos. Revísala en Ajustes.")
     if any(tok in msg for tok in ("timeout", "timed out")):
         return AIUserError(f"El modelo de {label} tardó demasiado en responder. Intenta de nuevo o prueba otro modelo.")
     if any(tok in msg for tok in ("connection", "connect", "dns", "network")):
@@ -247,8 +247,27 @@ def _translate_ai_error(exc: Exception, provider: str = "gemini") -> AIUserError
     return AIUserError(f"No se pudo completar la generación con {label}. Intenta de nuevo en unos momentos.")
 
 
+def should_failover_provider(exc: Exception) -> bool:
+    """Return True when failure warrants retrying with the other saved provider."""
+    msg = str(exc).lower()
+    non_failover_tokens = (
+        "primero agrega al menos",
+        "primero configura tu clave",
+        "están vacías",
+        "no contienen texto",
+        "verifica tu internet",
+        "no es válida",
+        "no tiene permisos",
+    )
+    if any(tok in msg for tok in non_failover_tokens):
+        return False
+    return True
+
+
 def _is_retryable_failure(exc: Exception) -> bool:
     msg = str(exc).lower()
+    if any(tok in msg for tok in ("429", "resource_exhausted", "quota", "rate limit", "too many requests")):
+        return True
     if any(
         stop_tok in msg
         for stop_tok in (

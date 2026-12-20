@@ -794,6 +794,84 @@ class AIServiceAndFlaskTests(unittest.TestCase):
             self.assertEqual(resp.status_code, 200, msg=f"Missing offline asset {asset_path}")
             resp.close()
 
+    def test_gemini_quota_exhaustion_fails_over_automatically_to_saved_nvidia_and_keeps_both_keys(self) -> None:
+        fake_models = FakeModelsAPI(
+            error=RuntimeError("429 RESOURCE_EXHAUSTED quota exceeded"),
+            model_ids=["models/gemini-2.5-flash", "models/gemini-2.5-flash-lite"],
+        )
+        nvidia_calls = []
+
+        def fake_nvidia_requester(method, url, headers=None, json_body=None, timeout=60):
+            if url.endswith("/models"):
+                return SimpleNamespace(
+                    status_code=200,
+                    ok=True,
+                    text="",
+                    json=lambda: {"data": [{"id": "nvidia/nemotron-3.5-super-vl-120b-a12b"}]},
+                )
+            nvidia_calls.append(json_body["model"])
+            payload = {
+                "overview": "Resumen generado con NVIDIA de respaldo.",
+                "key_points": ["Punto 1"],
+                "formulas": [],
+                "study_tips": ["Tip 1"],
+            }
+            return SimpleNamespace(
+                status_code=200,
+                ok=True,
+                text="",
+                json=lambda: {"choices": [{"message": {"content": json.dumps(payload)}}]},
+            )
+
+        flask_app = server.create_app(
+            ai_client_factory=lambda _k: FakeGenAIClient(fake_models),
+            nvidia_requester=fake_nvidia_requester,
+        )
+        client = flask_app.test_client()
+
+        client.post(
+            "/api/settings",
+            json={
+                "provider": "nvidia",
+                "api_key": "nvapi-backup-1111",
+                "model_name": "nvidia/nemotron-3.5-super-vl-120b-a12b",
+            },
+        )
+        client.post(
+            "/api/settings",
+            json={
+                "provider": "gemini",
+                "api_key": "AIzaPrimary2222",
+                "model_name": "gemini-2.5-flash",
+            },
+        )
+
+        # Switching back to NVIDIA without typing a key must test/save using preserved key
+        test_nv = client.post("/api/settings/test", json={"provider": "nvidia", "api_key": ""})
+        self.assertEqual(test_nv.status_code, 200)
+        self.assertEqual(test_nv.get_json()["provider"], "nvidia")
+
+        settings_view = client.get("/api/settings").get_json()
+        self.assertEqual(settings_view["provider"], "gemini")
+        self.assertTrue(settings_view["providers"]["gemini"]["configured"])
+        self.assertTrue(settings_view["providers"]["nvidia"]["configured"])
+
+        topic_id = client.post("/api/topics", json={"title": "Química"}).get_json()["id"]
+        client.post(f"/api/topics/{topic_id}/sources/text", json={"title": "pH", "content": "pH = -log[H+]"})
+
+        gen_res = client.post(f"/api/topics/{topic_id}/generate/summary", json={})
+        self.assertEqual(gen_res.status_code, 200)
+        body = gen_res.get_json()
+        self.assertEqual(body["summary"]["overview"], "Resumen generado con NVIDIA de respaldo.")
+        self.assertEqual(body["fallback_model"], "NVIDIA (nvidia/nemotron-3.5-super-vl-120b-a12b)")
+        self.assertEqual(nvidia_calls, ["nvidia/nemotron-3.5-super-vl-120b-a12b"])
+        self.assertEqual(config_store.load_config().provider, "gemini")
+
+        # Switching back to NVIDIA without pasting key switches primary cleanly
+        sw = client.post("/api/settings", json={"provider": "nvidia", "api_key": ""})
+        self.assertEqual(sw.status_code, 200)
+        self.assertEqual(sw.get_json()["provider"], "nvidia")
+
 
 if __name__ == "__main__":
     unittest.main()

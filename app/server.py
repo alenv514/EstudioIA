@@ -109,6 +109,26 @@ def create_app(
         view["can_self_update"] = updater_service.is_frozen_install() or update_install_dir is not None
         return view
 
+    def _run_with_failover(cfg: config_store.AppConfig, run_fn, fallback_used: list[str]):
+        try:
+            return run_fn(cfg.provider, cfg.api_key, cfg.model_name, fallback_used)
+        except ai_service.AIUserError as primary_err:
+            backup = config_store.get_backup_target(cfg)
+            if backup is None or not ai_service.should_failover_provider(primary_err):
+                raise
+            b_provider, b_key, b_model = backup
+            b_label = "NVIDIA" if b_provider == "nvidia" else "Gemini"
+            backup_fb: list[str] = []
+            try:
+                result = run_fn(b_provider, b_key, b_model, backup_fb)
+            except ai_service.AIUserError as backup_err:
+                raise ai_service.AIUserError(
+                    f"{primary_err} (El respaldo automático con {b_label} tampoco pudo completar: {backup_err})"
+                ) from backup_err
+            chosen_model = backup_fb[-1] if backup_fb else b_model
+            fallback_used.append(f"{b_label} ({chosen_model})")
+            return result
+
     @app.get("/api/settings")
     def get_settings():
         cfg = config_store.load_config()
@@ -118,10 +138,14 @@ def create_app(
     def test_settings():
         data = _json_body()
         cfg = config_store.load_config()
-        candidate_key = str(data.get("api_key") or "").strip() or cfg.api_key
-        provider = config_store.infer_provider(
-            candidate_key, str(data.get("provider") or "") or (cfg.provider if not data.get("api_key") else "")
-        )
+        raw_key = str(data.get("api_key") or "").strip()
+        requested_provider = str(data.get("provider") or "").strip().lower()
+        if raw_key:
+            candidate_key = raw_key
+            provider = config_store.infer_provider(candidate_key, requested_provider)
+        else:
+            provider = requested_provider if requested_provider in config_store.VALID_PROVIDERS else cfg.provider
+            candidate_key = cfg.key_for(provider)
         try:
             models = ai_service.validate_api_key_and_list_models(
                 candidate_key,
@@ -145,16 +169,19 @@ def create_app(
         data = _json_body()
         cfg = config_store.load_config()
         new_key = str(data.get("api_key") or "").strip()
-        effective_key = new_key if new_key else cfg.api_key
-        provider = config_store.infer_provider(
-            effective_key, str(data.get("provider") or "") or (cfg.provider if not new_key else "")
-        )
+        requested_provider = str(data.get("provider") or "").strip().lower()
+        if new_key:
+            provider = config_store.infer_provider(new_key, requested_provider)
+            effective_key = new_key
+        else:
+            provider = requested_provider if requested_provider in config_store.VALID_PROVIDERS else cfg.provider
+            effective_key = cfg.key_for(provider)
+
         default_model = (
             ai_service.FALLBACK_NVIDIA_MODEL if provider == "nvidia" else ai_service.FALLBACK_FLASH_MODEL
         )
-        model_name = str(data.get("model_name") or "").strip() or (
-            cfg.model_name if cfg.provider == provider and cfg.model_name else default_model
-        )
+        saved_model = cfg.model_for(provider)
+        model_name = str(data.get("model_name") or "").strip() or (saved_model if saved_model else default_model)
         library_dir = str(data["library_dir"]).strip() if "library_dir" in data else cfg.library_dir
         if "update_repo" in data:
             try:
@@ -164,6 +191,9 @@ def create_app(
         else:
             update_repo = cfg.update_repo
 
+        if not effective_key and cfg.api_key and requested_provider in config_store.VALID_PROVIDERS and requested_provider != cfg.provider:
+            label = "NVIDIA" if provider == "nvidia" else "Gemini"
+            return jsonify({"error": f"Pega tu clave de {label} para activar ese proveedor."}), 400
         if not effective_key and "library_dir" not in data and "update_repo" not in data:
             return jsonify({"error": "Ingresa tu clave de API para continuar."}), 400
 
@@ -338,15 +368,19 @@ def create_app(
         cfg = config_store.load_config()
         fallback_used: list[str] = []
         try:
-            summary_out = ai_service.generate_summary(
-                cfg.api_key,
-                cfg.model_name,
-                detail["title"],
-                selected_sources,
-                provider=cfg.provider,
-                client_factory=ai_client_factory,
-                nvidia_requester=nvidia_requester,
-                fallback_used=fallback_used,
+            summary_out = _run_with_failover(
+                cfg,
+                lambda p, k, m, fb: ai_service.generate_summary(
+                    k,
+                    m,
+                    detail["title"],
+                    selected_sources,
+                    provider=p,
+                    client_factory=ai_client_factory,
+                    nvidia_requester=nvidia_requester,
+                    fallback_used=fb,
+                ),
+                fallback_used,
             )
         except ai_service.AIUserError as exc:
             return jsonify({"error": str(exc)}), 400
@@ -369,16 +403,20 @@ def create_app(
         cfg = config_store.load_config()
         fallback_used: list[str] = []
         try:
-            cards = ai_service.generate_flashcards(
-                cfg.api_key,
-                cfg.model_name,
-                detail["title"],
-                selected_sources,
-                count=count,
-                provider=cfg.provider,
-                client_factory=ai_client_factory,
-                nvidia_requester=nvidia_requester,
-                fallback_used=fallback_used,
+            cards = _run_with_failover(
+                cfg,
+                lambda p, k, m, fb: ai_service.generate_flashcards(
+                    k,
+                    m,
+                    detail["title"],
+                    selected_sources,
+                    count=count,
+                    provider=p,
+                    client_factory=ai_client_factory,
+                    nvidia_requester=nvidia_requester,
+                    fallback_used=fb,
+                ),
+                fallback_used,
             )
         except ai_service.AIUserError as exc:
             return jsonify({"error": str(exc)}), 400
@@ -406,17 +444,21 @@ def create_app(
         cfg = config_store.load_config()
         fallback_used: list[str] = []
         try:
-            questions = ai_service.generate_quiz(
-                cfg.api_key,
-                cfg.model_name,
-                detail["title"],
-                selected_sources,
-                count=count,
-                include_short=include_short,
-                provider=cfg.provider,
-                client_factory=ai_client_factory,
-                nvidia_requester=nvidia_requester,
-                fallback_used=fallback_used,
+            questions = _run_with_failover(
+                cfg,
+                lambda p, k, m, fb: ai_service.generate_quiz(
+                    k,
+                    m,
+                    detail["title"],
+                    selected_sources,
+                    count=count,
+                    include_short=include_short,
+                    provider=p,
+                    client_factory=ai_client_factory,
+                    nvidia_requester=nvidia_requester,
+                    fallback_used=fb,
+                ),
+                fallback_used,
             )
         except ai_service.AIUserError as exc:
             return jsonify({"error": str(exc)}), 400
@@ -458,16 +500,20 @@ def create_app(
         else:
             cfg = config_store.load_config()
             try:
-                eval_res = ai_service.evaluate_short_answer(
-                    cfg.api_key,
-                    cfg.model_name,
-                    question["question"],
-                    question["correct_answer"],
-                    user_answer,
-                    provider=cfg.provider,
-                    client_factory=ai_client_factory,
-                    nvidia_requester=nvidia_requester,
-                    fallback_used=fallback_used,
+                eval_res = _run_with_failover(
+                    cfg,
+                    lambda p, k, m, fb: ai_service.evaluate_short_answer(
+                        k,
+                        m,
+                        question["question"],
+                        question["correct_answer"],
+                        user_answer,
+                        provider=p,
+                        client_factory=ai_client_factory,
+                        nvidia_requester=nvidia_requester,
+                        fallback_used=fb,
+                    ),
+                    fallback_used,
                 )
             except ai_service.AIUserError as exc:
                 return jsonify({"error": str(exc)}), 400
@@ -532,15 +578,19 @@ def create_app(
         cfg = config_store.load_config()
         fallback_used: list[str] = []
         try:
-            mm_out = ai_service.generate_mind_map(
-                cfg.api_key,
-                cfg.model_name,
-                detail["title"],
-                selected_sources,
-                provider=cfg.provider,
-                client_factory=ai_client_factory,
-                nvidia_requester=nvidia_requester,
-                fallback_used=fallback_used,
+            mm_out = _run_with_failover(
+                cfg,
+                lambda p, k, m, fb: ai_service.generate_mind_map(
+                    k,
+                    m,
+                    detail["title"],
+                    selected_sources,
+                    provider=p,
+                    client_factory=ai_client_factory,
+                    nvidia_requester=nvidia_requester,
+                    fallback_used=fb,
+                ),
+                fallback_used,
             )
         except ai_service.AIUserError as exc:
             return jsonify({"error": str(exc)}), 400
@@ -564,15 +614,19 @@ def create_app(
         cfg = config_store.load_config()
         fallback_used: list[str] = []
         try:
-            site_out = ai_service.generate_interactive_site(
-                cfg.api_key,
-                cfg.model_name,
-                detail["title"],
-                selected_sources,
-                provider=cfg.provider,
-                client_factory=ai_client_factory,
-                nvidia_requester=nvidia_requester,
-                fallback_used=fallback_used,
+            site_out = _run_with_failover(
+                cfg,
+                lambda p, k, m, fb: ai_service.generate_interactive_site(
+                    k,
+                    m,
+                    detail["title"],
+                    selected_sources,
+                    provider=p,
+                    client_factory=ai_client_factory,
+                    nvidia_requester=nvidia_requester,
+                    fallback_used=fb,
+                ),
+                fallback_used,
             )
         except ai_service.AIUserError as exc:
             return jsonify({"error": str(exc)}), 400

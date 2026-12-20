@@ -71,6 +71,41 @@ class ConfigAndDatabaseTests(unittest.TestCase):
         self.assertEqual(paths.get_data_dir(), Path(self.temp_dir.name))
         self.assertTrue(paths.get_uploads_dir().is_dir())
 
+    def test_dual_provider_keys_and_models_persist_when_switching_or_from_preset(self) -> None:
+        preset_path = Path(self.temp_dir.name) / "preset_dual.json"
+        preset_path.write_text(
+            json.dumps(
+                {
+                    "provider": "nvidia",
+                    "api_key": "nvapi-preset-key-1111",
+                    "model_name": "nvidia/nemotron-3.5-super-vl-120b-a12b",
+                }
+            ),
+            encoding="utf-8",
+        )
+        initial = config_store.load_config(preset_path=preset_path)
+        self.assertEqual(initial.provider, "nvidia")
+        self.assertEqual(initial.nvidia_api_key, "nvapi-preset-key-1111")
+
+        saved_gemini = config_store.save_config(
+            "AIzaSyGeminiPrimary2222",
+            "gemini-2.5-flash",
+            provider="gemini",
+            preset_path=preset_path,
+        )
+        self.assertEqual(saved_gemini.provider, "gemini")
+        self.assertEqual(saved_gemini.gemini_api_key, "AIzaSyGeminiPrimary2222")
+        self.assertEqual(saved_gemini.nvidia_api_key, "nvapi-preset-key-1111")
+        self.assertEqual(config_store.get_backup_target(saved_gemini), ("nvidia", "nvapi-preset-key-1111", "nvidia/nemotron-3.5-super-vl-120b-a12b"))
+
+        public = config_store.public_config_view(saved_gemini)
+        self.assertTrue(public["providers"]["gemini"]["configured"])
+        self.assertEqual(public["providers"]["gemini"]["api_key_masked"], "...2222")
+        self.assertTrue(public["providers"]["nvidia"]["configured"])
+        self.assertEqual(public["providers"]["nvidia"]["api_key_masked"], "...1111")
+        self.assertNotIn("AIzaSyGeminiPrimary2222", json.dumps(public))
+        self.assertNotIn("nvapi-preset-key-1111", json.dumps(public))
+
     def test_topic_flashcard_quiz_and_mistakes_flow(self) -> None:
         topic_id = db.create_topic("Biología BGU", "Temario UTA")
         db.add_source(topic_id, "text", "Apuntes.txt", "text/plain", None, "ADN y ARN", 1)
