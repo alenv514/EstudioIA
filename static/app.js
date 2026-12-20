@@ -346,6 +346,140 @@ function renderSources() {
   });
 }
 
+function appendFormattedInline(parentEl, rawText) {
+  const text = String(rawText || "");
+  const tokenRe =
+    /(\$\$[\s\S]+?\$\$|\\\[[\s\S]+?\\\]|\\\([\s\S]+?\\\)|\$(?:\\.|[^$\n])+?\$|\*\*([^*\n]+?)\*\*|__([^_\n]+?)__|\*([^*\n]+?)\*|`([^`\n]+?)`)/g;
+  let lastIndex = 0;
+  let match;
+  while ((match = tokenRe.exec(text)) !== null) {
+    if (match.index > lastIndex) {
+      parentEl.appendChild(document.createTextNode(text.slice(lastIndex, match.index)));
+    }
+    if (match[2] !== undefined || match[3] !== undefined) {
+      const strong = document.createElement("strong");
+      appendFormattedInline(strong, match[2] ?? match[3]);
+      parentEl.appendChild(strong);
+    } else if (match[4] !== undefined) {
+      const em = document.createElement("em");
+      appendFormattedInline(em, match[4]);
+      parentEl.appendChild(em);
+    } else if (match[5] !== undefined) {
+      const code = document.createElement("code");
+      code.className = "rt-code";
+      code.textContent = match[5];
+      parentEl.appendChild(code);
+    } else {
+      parentEl.appendChild(document.createTextNode(match[0]));
+    }
+    lastIndex = tokenRe.lastIndex;
+  }
+  if (lastIndex < text.length) {
+    parentEl.appendChild(document.createTextNode(text.slice(lastIndex)));
+  }
+}
+
+function setRichInlineText(el, rawText) {
+  if (!el) return;
+  el.replaceChildren();
+  appendFormattedInline(el, rawText);
+}
+
+function renderRichText(container, rawText) {
+  const normalized = String(rawText || "").replace(/\n+\s*([.,;:])(?=\s|$)/g, "$1");
+  const lines = normalized.split(/\r?\n/);
+  let listEl = null;
+  let listTag = "";
+
+  const flushList = () => {
+    if (listEl) {
+      container.appendChild(listEl);
+      listEl = null;
+      listTag = "";
+    }
+  };
+
+  for (let i = 0; i < lines.length; i += 1) {
+    const trimmed = lines[i].trim();
+    if (!trimmed) {
+      flushList();
+      continue;
+    }
+
+    if (trimmed.startsWith("$$") && (trimmed === "$$" || !trimmed.slice(2).includes("$$"))) {
+      flushList();
+      const mathLines = [trimmed];
+      while (i + 1 < lines.length) {
+        i += 1;
+        const nextLine = lines[i].trim();
+        mathLines.push(nextLine);
+        if (nextLine.includes("$$")) break;
+      }
+      const p = document.createElement("p");
+      p.className = "rt-math-block";
+      p.textContent = mathLines.join("\n");
+      container.appendChild(p);
+      continue;
+    }
+
+    if (/^(?:-{3,}|\*{3,}|_{3,})$/.test(trimmed)) {
+      flushList();
+      const hr = document.createElement("hr");
+      hr.className = "rt-hr";
+      container.appendChild(hr);
+      continue;
+    }
+
+    const headingMatch = trimmed.match(/^(#{1,4})\s+(.+)$/);
+    if (headingMatch) {
+      flushList();
+      const h = document.createElement("h5");
+      h.className = `rt-heading rt-h${headingMatch[1].length}`;
+      appendFormattedInline(h, headingMatch[2]);
+      container.appendChild(h);
+      continue;
+    }
+
+    const ulMatch = trimmed.match(/^[-*•]\s+(.+)$/);
+    if (ulMatch) {
+      if (listTag !== "ul") {
+        flushList();
+        listTag = "ul";
+        listEl = document.createElement("ul");
+        listEl.className = "rt-list";
+      }
+      const li = document.createElement("li");
+      appendFormattedInline(li, ulMatch[1]);
+      listEl.appendChild(li);
+      continue;
+    }
+
+    const olMatch = trimmed.match(/^(\d+)[.)]\s+(.+)$/);
+    if (olMatch) {
+      const startNum = Number(olMatch[1]);
+      if (listTag !== "ol") {
+        flushList();
+        listTag = "ol";
+        listEl = document.createElement("ol");
+        listEl.className = "rt-list";
+        if (Number.isFinite(startNum) && startNum > 1) {
+          listEl.start = startNum;
+        }
+      }
+      const li = document.createElement("li");
+      appendFormattedInline(li, olMatch[2]);
+      listEl.appendChild(li);
+      continue;
+    }
+
+    flushList();
+    const p = document.createElement("p");
+    appendFormattedInline(p, trimmed);
+    container.appendChild(p);
+  }
+  flushList();
+}
+
 function updateChatSourcesPill() {
   const pill = $("chat-sources-pill");
   if (!pill) return;
@@ -386,14 +520,7 @@ function renderChat() {
 
     const body = document.createElement("div");
     body.className = "chat-msg-body";
-    const lines = String(msg.content || "")
-      .replace(/\n+\s*([.,;:])(?=\s|$)/g, "$1")
-      .split(/\n+/);
-    lines.forEach((line) => {
-      const p = document.createElement("p");
-      p.textContent = line;
-      body.appendChild(p);
-    });
+    renderRichText(body, msg.content);
     row.appendChild(body);
 
     if (msg.role === "assistant" && msg.source_hint) {
@@ -425,7 +552,7 @@ function renderSummary() {
   }
 
   const p = document.createElement("p");
-  p.textContent = summary.overview;
+  setRichInlineText(p, summary.overview);
   box.appendChild(p);
 
   if (summary.key_points?.length) {
@@ -434,7 +561,7 @@ function renderSummary() {
     const ul = document.createElement("ul");
     summary.key_points.forEach((pt) => {
       const li = document.createElement("li");
-      li.textContent = pt;
+      setRichInlineText(li, pt);
       ul.appendChild(li);
     });
     box.append(h4, ul);
@@ -469,7 +596,7 @@ function renderSummary() {
         varList.className = "formula-var-list";
         item.variables.forEach((v) => {
           const li = document.createElement("li");
-          li.textContent = v;
+          setRichInlineText(li, v);
           varList.appendChild(li);
         });
         card.append(varLabel, varList);
@@ -481,7 +608,7 @@ function renderSummary() {
         useLabel.textContent = "Cómo se utiliza";
         const useText = document.createElement("p");
         useText.className = "formula-use";
-        useText.textContent = item.how_to_use;
+        setRichInlineText(useText, item.how_to_use);
         card.append(useLabel, useText);
       }
 
@@ -491,7 +618,7 @@ function renderSummary() {
         exLabel.textContent = "Ejemplo resuelto";
         const exText = document.createElement("p");
         exText.className = "formula-example";
-        exText.textContent = item.example;
+        setRichInlineText(exText, item.example);
         card.append(exLabel, exText);
       }
 
@@ -506,7 +633,7 @@ function renderSummary() {
     const ul = document.createElement("ul");
     summary.study_tips.forEach((tip) => {
       const li = document.createElement("li");
-      li.textContent = tip;
+      setRichInlineText(li, tip);
       ul.appendChild(li);
     });
     box.append(h4, ul);
@@ -519,7 +646,7 @@ function showMindMapDetail(node, kindLabel) {
   state.selectedMindMapNode = { node, kindLabel };
   $("mm-detail-title").textContent = node.title || node.center_topic || "Tema";
   $("mm-detail-kind").textContent = kindLabel;
-  $("mm-detail-body").textContent = node.detail || node.summary || node.center_summary || "";
+  setRichInlineText($("mm-detail-body"), node.detail || node.summary || node.center_summary || "");
   const kwBox = $("mm-detail-keywords");
   kwBox.replaceChildren();
   (node.keywords || []).forEach((kw) => {
@@ -910,7 +1037,7 @@ function renderFlashcards() {
   const box = $("flashcard-box");
   box.classList.toggle("flipped", state.cardFlipped);
   $("flashcard-side-label").textContent = state.cardFlipped ? "RESPUESTA" : "PREGUNTA";
-  $("flashcard-text").textContent = state.cardFlipped ? card.back : card.front;
+  setRichInlineText($("flashcard-text"), state.cardFlipped ? card.back : card.front);
   $("flashcard-hint").textContent = card.source_hint ? `Fuente: ${card.source_hint}` : "";
   renderMath(box);
 }
@@ -1039,7 +1166,7 @@ function renderQuizQuestion() {
   const q = session.items[session.index];
 
   $("quiz-progress-label").textContent = `Pregunta ${session.index + 1} de ${session.items.length}`;
-  $("quiz-question-text").textContent = q.question;
+  setRichInlineText($("quiz-question-text"), q.question);
   $("quiz-feedback-box").classList.add("hidden");
   $("quiz-short-input").value = "";
   $("quiz-short-input").disabled = false;
@@ -1055,7 +1182,7 @@ function renderQuizQuestion() {
       btn.type = "button";
       btn.className = "quiz-option-btn";
       btn.dataset.optionValue = optionText;
-      btn.textContent = optionText;
+      setRichInlineText(btn, optionText);
       btn.addEventListener("click", () => submitQuizAnswer(optionText, btn));
       optBox.appendChild(btn);
     });
@@ -1097,7 +1224,7 @@ async function submitQuizAnswer(answerText, clickedBtn = null) {
     const fb = $("quiz-feedback-box");
     fb.className = `quiz-feedback ${res.is_correct ? "ok" : "bad"}`;
     $("quiz-feedback-title").textContent = res.is_correct ? "¡Respuesta correcta!" : "Para repasar";
-    $("quiz-feedback-body").textContent = `${res.feedback} ${res.explanation || ""}`.trim();
+    setRichInlineText($("quiz-feedback-body"), `${res.feedback} ${res.explanation || ""}`.trim());
     $("quiz-feedback-source").textContent = res.source_hint ? `Referencia: ${res.source_hint}` : "";
     $("btn-next-question").textContent =
       session.index + 1 >= session.items.length ? "Ver resultado" : "Siguiente pregunta";
