@@ -250,6 +250,9 @@ function switchTab(tabName) {
   document.querySelectorAll(".tab-panel").forEach((p) => {
     p.classList.toggle("active", p.id === `tab-${tabName}`);
   });
+  if (tabName === "mindmap") {
+    requestAnimationFrame(drawMindMapLinks);
+  }
   if (tabName === "site") {
     renderInteractiveSite();
   }
@@ -464,18 +467,100 @@ function showMindMapDetail(node, kindLabel) {
   renderMath(kwBox);
 }
 
-function setMindMapNodeContent(btn, titleText, descText = "") {
+function setMindMapNodeContent(btn, titleText, descText = "", keywords = [], badgeText = "") {
   btn.replaceChildren();
+  const topRow = document.createElement("span");
+  topRow.className = "mm-inline-head";
+  if (badgeText) {
+    const numEl = document.createElement("span");
+    numEl.className = "mm-branch-num";
+    numEl.textContent = badgeText;
+    topRow.appendChild(numEl);
+  }
   const titleEl = document.createElement("span");
   titleEl.className = "mm-inline-title";
   titleEl.textContent = titleText || "";
-  btn.appendChild(titleEl);
+  topRow.appendChild(titleEl);
+  btn.appendChild(topRow);
   if (state.mindMapShowDetails && descText) {
     const descEl = document.createElement("span");
     descEl.className = "mm-inline-desc";
     descEl.textContent = descText;
     btn.appendChild(descEl);
   }
+  if (state.mindMapShowDetails && keywords?.length) {
+    const kwRow = document.createElement("span");
+    kwRow.className = "mm-inline-kw-row";
+    keywords.slice(0, 3).forEach((kw) => {
+      const chip = document.createElement("span");
+      chip.className = "mm-inline-kw";
+      chip.textContent = kw;
+      kwRow.appendChild(chip);
+    });
+    btn.appendChild(kwRow);
+  }
+}
+
+function drawMindMapLinks() {
+  const tree = $("mindmap-tree");
+  const canvas = tree?.querySelector(".mm-canvas-inner");
+  const svg = canvas?.querySelector(".mm-links-svg");
+  const rootEl = canvas?.querySelector(".mm-root-node");
+  if (!tree || !canvas || !svg || !rootEl) return;
+
+  const canvasRect = canvas.getBoundingClientRect();
+  if (canvasRect.width === 0 || canvasRect.height === 0) return;
+
+  const w = Math.ceil(canvas.scrollWidth);
+  const h = Math.ceil(canvas.scrollHeight);
+  svg.setAttribute("width", String(w));
+  svg.setAttribute("height", String(h));
+  svg.setAttribute("viewBox", `0 0 ${w} ${h}`);
+  svg.replaceChildren();
+
+  const svgNs = "http://www.w3.org/2000/svg";
+  const appendCurve = (x1, y1, x2, y2, kind, isActive) => {
+    const dx = Math.max(24, (x2 - x1) * 0.52);
+    const d = `M ${x1.toFixed(1)} ${y1.toFixed(1)} C ${(x1 + dx).toFixed(1)} ${y1.toFixed(1)}, ${(x2 - dx).toFixed(1)} ${y2.toFixed(1)}, ${x2.toFixed(1)} ${y2.toFixed(1)}`;
+    const path = document.createElementNS(svgNs, "path");
+    path.setAttribute("d", d);
+    path.setAttribute("fill", "none");
+    path.setAttribute("class", `mm-link mm-link-${kind}${isActive ? " active" : ""}`);
+    svg.appendChild(path);
+
+    const dot = document.createElementNS(svgNs, "circle");
+    dot.setAttribute("cx", x2.toFixed(1));
+    dot.setAttribute("cy", y2.toFixed(1));
+    dot.setAttribute("r", isActive ? "4" : "3");
+    dot.setAttribute("class", `mm-link-dot mm-link-dot-${kind}${isActive ? " active" : ""}`);
+    svg.appendChild(dot);
+  };
+
+  const rootRect = rootEl.getBoundingClientRect();
+  const rootX = rootRect.right - canvasRect.left;
+  const rootY = rootRect.top + rootRect.height / 2 - canvasRect.top;
+
+  canvas.querySelectorAll(".mm-branch-row").forEach((row) => {
+    const card = row.querySelector(".mm-branch-card");
+    if (!card) return;
+    const cardRect = card.getBoundingClientRect();
+    const bx1 = cardRect.left - canvasRect.left;
+    const by1 = cardRect.top + cardRect.height / 2 - canvasRect.top;
+    const branchBtn = card.querySelector(".mm-branch-btn");
+    const branchActive =
+      Boolean(branchBtn?.classList.contains("active")) ||
+      Boolean(row.querySelector(".mm-leaf-btn.active"));
+    appendCurve(rootX, rootY, bx1, by1, "branch", branchActive);
+
+    const bx2 = cardRect.right - canvasRect.left;
+    row.querySelectorAll(".mm-leaf-btn").forEach((leafBtn) => {
+      const lRect = leafBtn.getBoundingClientRect();
+      const lx = lRect.left - canvasRect.left;
+      const ly = lRect.top + lRect.height / 2 - canvasRect.top;
+      const leafActive = leafBtn.classList.contains("active");
+      appendCurve(bx2, by1, lx, ly, "leaf", leafActive);
+    });
+  });
 }
 
 function updateMindMapControls(mm) {
@@ -538,17 +623,30 @@ function renderMindMap() {
   const tree = $("mindmap-tree");
   tree.replaceChildren();
 
+  const canvas = document.createElement("div");
+  canvas.className = "mm-canvas-inner";
+  const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+  svg.setAttribute("class", "mm-links-svg");
+  svg.setAttribute("aria-hidden", "true");
+  canvas.appendChild(svg);
+
   const rootBtn = document.createElement("button");
   rootBtn.type = "button";
   const isRootActive =
     !state.selectedMindMapNode || state.selectedMindMapNode.kindLabel === "Tema central";
   rootBtn.className = `mm-root-node ${isRootActive ? "active" : ""}`;
-  rootBtn.textContent = mm.center_topic;
+  const rootEyebrow = document.createElement("span");
+  rootEyebrow.className = "mm-root-eyebrow";
+  rootEyebrow.textContent = `Mapa del tema · ${(mm.branches || []).length} ramas`;
+  const rootTitle = document.createElement("span");
+  rootTitle.className = "mm-root-title";
+  rootTitle.textContent = mm.center_topic || "";
+  rootBtn.append(rootEyebrow, rootTitle);
   rootBtn.addEventListener("click", () => {
     showMindMapDetail(mm, "Tema central");
     renderMindMap();
   });
-  tree.appendChild(rootBtn);
+  canvas.appendChild(rootBtn);
 
   const branchesWrap = document.createElement("div");
   branchesWrap.className = "mm-branches";
@@ -558,26 +656,30 @@ function renderMindMap() {
     row.className = "mm-branch-row";
 
     const card = document.createElement("div");
-    card.className = "mm-branch-card";
-
-    const bBtn = document.createElement("button");
-    bBtn.type = "button";
     const isBranchActive =
       state.selectedMindMapNode?.kindLabel === "Rama principal" &&
       state.selectedMindMapNode?.node === branch;
+    const isLeafInBranchActive =
+      state.selectedMindMapNode?.kindLabel === "Subtema" &&
+      (branch.nodes || []).includes(state.selectedMindMapNode?.node);
+    card.className = `mm-branch-card${isBranchActive || isLeafInBranchActive ? " has-active" : ""}`;
+
+    const bBtn = document.createElement("button");
+    bBtn.type = "button";
     bBtn.className = `mm-branch-btn ${isBranchActive ? "active" : ""}`;
-    setMindMapNodeContent(bBtn, branch.title, branch.summary);
+    setMindMapNodeContent(bBtn, branch.title, branch.summary, [], String(idx + 1));
     bBtn.addEventListener("click", () => {
       showMindMapDetail(branch, "Rama principal");
       renderMindMap();
     });
 
     const collapsed = state.collapsedBranches.has(idx);
+    const leafCount = (branch.nodes || []).length;
     const toggleBtn = document.createElement("button");
     toggleBtn.type = "button";
-    toggleBtn.className = "mm-toggle-btn";
+    toggleBtn.className = `mm-toggle-btn${collapsed ? " is-collapsed" : ""}`;
     toggleBtn.title = collapsed ? "Expandir subtemas" : "Ocultar subtemas";
-    toggleBtn.textContent = collapsed ? `+${(branch.nodes || []).length}` : "−";
+    toggleBtn.textContent = collapsed ? `+${leafCount}` : "−";
     toggleBtn.addEventListener("click", (e) => {
       e.stopPropagation();
       if (state.collapsedBranches.has(idx)) state.collapsedBranches.delete(idx);
@@ -588,7 +690,7 @@ function renderMindMap() {
     card.append(bBtn, toggleBtn);
     row.appendChild(card);
 
-    if (!collapsed && (branch.nodes || []).length) {
+    if (!collapsed && leafCount) {
       const leavesWrap = document.createElement("div");
       leavesWrap.className = "mm-leaves";
       branch.nodes.forEach((leaf) => {
@@ -598,7 +700,7 @@ function renderMindMap() {
           state.selectedMindMapNode?.kindLabel === "Subtema" &&
           state.selectedMindMapNode?.node === leaf;
         lBtn.className = `mm-leaf-btn ${isLeafActive ? "active" : ""}`;
-        setMindMapNodeContent(lBtn, leaf.title, leaf.detail);
+        setMindMapNodeContent(lBtn, leaf.title, leaf.detail, leaf.keywords || []);
         lBtn.addEventListener("click", () => {
           showMindMapDetail(leaf, "Subtema");
           renderMindMap();
@@ -611,8 +713,10 @@ function renderMindMap() {
     branchesWrap.appendChild(row);
   });
 
-  tree.appendChild(branchesWrap);
+  canvas.appendChild(branchesWrap);
+  tree.appendChild(canvas);
   renderMath(tree);
+  requestAnimationFrame(drawMindMapLinks);
   if (!state.selectedMindMapNode) {
     showMindMapDetail(mm, "Tema central");
   }
@@ -1587,10 +1691,20 @@ function wireEvents() {
       showToast(err.message, "error");
     }
   });
+  window.addEventListener("resize", () => {
+    if (state.activeTab === "mindmap") {
+      requestAnimationFrame(drawMindMapLinks);
+    }
+  });
 }
 
 async function init() {
   wireEvents();
+  document.fonts?.ready?.then(() => {
+    if (state.activeTab === "mindmap") {
+      drawMindMapLinks();
+    }
+  });
   state.settings = await api("/api/settings");
   applyProviderFormMeta(state.settings.provider || "gemini", state.settings.model_name || "");
   renderSettingsUI();
