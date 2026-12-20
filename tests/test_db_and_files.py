@@ -174,6 +174,24 @@ class ConfigAndDatabaseTests(unittest.TestCase):
         self.assertEqual(paths_to_remove, [str(fake_file)])
         self.assertIsNone(db.get_topic_detail(topic_id))
 
+    def test_chat_messages_persist_and_cascade_on_topic_delete(self) -> None:
+        topic_id = db.create_topic("Química")
+        u_msg = db.add_chat_message(topic_id, "user", "¿Cómo calculo el pH?")
+        a_msg = db.add_chat_message(topic_id, "assistant", r"Usa $$\text{pH} = -\log[\text{H}^+]$$.", "01_Acidos.pdf")
+        self.assertEqual(u_msg["role"], "user")
+        self.assertEqual(a_msg["source_hint"], "01_Acidos.pdf")
+
+        detail = db.get_topic_detail(topic_id)
+        self.assertEqual(len(detail["chat_messages"]), 2)
+        self.assertEqual(detail["chat_messages"][1]["content"], r"Usa $$\text{pH} = -\log[\text{H}^+]$$.")
+
+        db.clear_chat_messages(topic_id)
+        self.assertEqual(db.get_topic_detail(topic_id)["chat_messages"], [])
+
+        db.add_chat_message(topic_id, "user", "Otra duda")
+        db.delete_topic(topic_id)
+        self.assertIsNone(db.get_topic_detail(topic_id))
+
 
 class FileServiceTests(unittest.TestCase):
     def setUp(self) -> None:

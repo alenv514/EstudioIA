@@ -665,4 +665,64 @@ def create_app(
             headers={"Content-Disposition": f'attachment; filename="sitio_{slug}.html"'},
         )
 
+    @app.post("/api/topics/<int:topic_id>/chat")
+    def send_chat_message(topic_id: int):
+        detail = db.get_topic_detail(topic_id)
+        if detail is None:
+            return jsonify({"error": "Tema no encontrado."}), 404
+        data = _json_body()
+        clean_msg = str(data.get("message") or "").strip()
+        if not clean_msg:
+            return jsonify({"error": "Escribe una pregunta para conversar con la IA."}), 400
+        try:
+            selected_sources = _filter_sources_for_generation(detail, data)
+        except ValueError as exc:
+            return jsonify({"error": str(exc)}), 400
+
+        cfg = config_store.load_config()
+        fallback_used: list[str] = []
+        history = detail.get("chat_messages", [])[-8:]
+        try:
+            chat_out = _run_with_failover(
+                cfg,
+                lambda p, k, m, fb: ai_service.answer_topic_question(
+                    k,
+                    m,
+                    detail["title"],
+                    selected_sources,
+                    clean_msg,
+                    history=history,
+                    provider=p,
+                    client_factory=ai_client_factory,
+                    nvidia_requester=nvidia_requester,
+                    fallback_used=fb,
+                ),
+                fallback_used,
+            )
+        except ai_service.AIUserError as exc:
+            return jsonify({"error": str(exc)}), 400
+
+        if db.get_topic_detail(topic_id) is None:
+            return jsonify({"error": "El tema fue eliminado mientras se generaba la respuesta."}), 404
+        user_msg = db.add_chat_message(topic_id, "user", clean_msg)
+        assistant_msg = db.add_chat_message(topic_id, "assistant", chat_out.reply, chat_out.source_hint)
+        refreshed = db.get_topic_detail(topic_id)
+        return jsonify(
+            _with_fallback_meta(
+                {
+                    "user_message": user_msg,
+                    "assistant_message": assistant_msg,
+                    "chat_messages": refreshed["chat_messages"],
+                },
+                fallback_used,
+            )
+        )
+
+    @app.delete("/api/topics/<int:topic_id>/chat")
+    def clear_topic_chat(topic_id: int):
+        if db.get_topic_detail(topic_id) is None:
+            return jsonify({"error": "Tema no encontrado."}), 404
+        db.clear_chat_messages(topic_id)
+        return jsonify({"ok": True})
+
     return app

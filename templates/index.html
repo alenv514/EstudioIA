@@ -70,6 +70,7 @@
           <button class="tab-btn" data-tab="flashcards">Tarjetas</button>
           <button class="tab-btn" data-tab="quiz">Cuestionarios</button>
           <button class="tab-btn" data-tab="site">Site interactivo</button>
+          <button class="tab-btn" data-tab="chat">Chat IA</button>
         </div>
 
         <div id="loading-bar" class="loading-bar hidden">
@@ -296,6 +297,39 @@
               title="Vista previa del sitio interactivo"
               sandbox="allow-scripts"
             ></iframe>
+          </div>
+        </div>
+
+        <div id="tab-chat" class="tab-panel">
+          <div class="card chat-card">
+            <div class="card-head">
+              <div>
+                <h3>Chat IA sobre tus fuentes</h3>
+                <span class="muted">Pregunta dudas sobre los PDFs, apuntes o fórmulas marcadas en Material</span>
+              </div>
+              <div class="filter-group">
+                <span id="chat-sources-pill" class="pill pill-green">0 fuentes</span>
+                <button id="btn-clear-chat" type="button" class="btn btn-sm btn-outline" disabled>Limpiar chat</button>
+              </div>
+            </div>
+
+            <div id="chat-messages" class="chat-messages"></div>
+
+            <div id="chat-suggestions" class="chat-suggestions hidden">
+              <button type="button" class="chat-chip" data-prompt="Explícame este tema de forma sencilla paso a paso.">Explícame este tema desde cero</button>
+              <button type="button" class="chat-chip" data-prompt="¿Qué fórmulas entran en este tema y cómo se usan paso a paso?">¿Qué fórmulas hay y cómo se usan?</button>
+              <button type="button" class="chat-chip" data-prompt="Resuelve un ejercicio de ejemplo explicado paso a paso.">Hazme un ejemplo resuelto</button>
+            </div>
+
+            <form id="chat-form" class="chat-composer">
+              <textarea
+                id="chat-input"
+                rows="2"
+                placeholder="Escribe tu duda sobre los archivos marcados... (Enter para enviar)"
+                required
+              ></textarea>
+              <button id="btn-send-chat" type="submit" class="btn btn-pink">Enviar</button>
+            </form>
           </div>
         </div>
           </div>

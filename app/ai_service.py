@@ -179,6 +179,15 @@ class InteractiveSiteOutput(BaseModel):
     )
 
 
+class TopicChatOutput(BaseModel):
+    """Structured tutor chat reply grounded in selected topic sources."""
+
+    reply: str = Field(
+        description="Respuesta clara y didáctica en español; usa LaTeX ($...$ o $$...$$ con \\frac{}{}) para fórmulas y explica cómo aplicarlas."
+    )
+    source_hint: str = Field(description="Archivo o subtema de las fuentes usado para responder.")
+
+
 def _default_client_factory(api_key: str):
     return genai.Client(api_key=api_key)
 
@@ -1153,3 +1162,51 @@ def generate_interactive_site(
     )
     result.html_content = _strip_code_fences(result.html_content)
     return result
+
+
+def answer_topic_question(
+    api_key: str,
+    model_name: str,
+    topic_title: str,
+    sources: list[dict],
+    question: str,
+    history: list[dict] | None = None,
+    provider: str = "",
+    client_factory: Callable | None = None,
+    nvidia_requester: Callable | None = None,
+    fallback_used: list[str] | None = None,
+) -> TopicChatOutput:
+    """Answer a student's free-form question grounded in selected study sources."""
+    clean_question = (question or "").strip()
+    if not clean_question:
+        raise AIUserError("Escribe una pregunta para conversar con la IA.")
+
+    recent = (history or [])[-8:]
+    history_lines: list[str] = []
+    for item in recent:
+        who = "Estudiante" if item.get("role") == "user" else "Tutor"
+        text = str(item.get("content") or "").strip()
+        if text:
+            history_lines.append(f"{who}: {text}")
+    history_block = "\n".join(history_lines) if history_lines else "(Sin mensajes previos)"
+
+    prompt = (
+        f"Tema de estudio: '{topic_title}'.\n"
+        f"Historial reciente de conversación:\n{history_block}\n\n"
+        f"Nueva pregunta del estudiante: {clean_question}\n\n"
+        "Responde de forma clara, amable y precisa basándote en las fuentes seleccionadas. "
+        "Si el estudiante pregunta sobre una fórmula o ejercicio, muestra las ecuaciones con LaTeX ($...$ o $$...$$ "
+        "usando \\frac{}{}) y explica paso a paso cómo sustituir y despejar."
+    )
+    return _run_topic_generation(
+        api_key,
+        model_name,
+        sources,
+        prompt,
+        TopicChatOutput,
+        0.3,
+        provider,
+        client_factory,
+        nvidia_requester,
+        fallback_used=fallback_used,
+    )

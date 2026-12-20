@@ -296,6 +296,7 @@ function renderSources() {
     checkbox.addEventListener("change", () => {
       if (checkbox.checked) state.selectedSourceIds.add(src.id);
       else state.selectedSourceIds.delete(src.id);
+      updateChatSourcesPill();
     });
     info.appendChild(checkbox);
 
@@ -343,6 +344,71 @@ function renderSources() {
     row.append(info, del);
     box.appendChild(row);
   });
+}
+
+function updateChatSourcesPill() {
+  const pill = $("chat-sources-pill");
+  if (!pill) return;
+  const count = state.selectedSourceIds.size;
+  pill.textContent = `${count} ${count === 1 ? "fuente marcada" : "fuentes marcadas"}`;
+  pill.className = count > 0 ? "pill pill-green" : "pill pill-pink";
+}
+
+function renderChat() {
+  const box = $("chat-messages");
+  const sugBox = $("chat-suggestions");
+  const clearBtn = $("btn-clear-chat");
+  if (!box || !state.currentTopic) return;
+
+  updateChatSourcesPill();
+  const messages = state.currentTopic.chat_messages || [];
+  if (clearBtn) clearBtn.disabled = messages.length === 0;
+  if (sugBox) sugBox.classList.toggle("hidden", messages.length > 0);
+
+  box.replaceChildren();
+  if (!messages.length) {
+    const empty = document.createElement("div");
+    empty.className = "empty-inline";
+    empty.textContent =
+      "Aún no hay mensajes. Escribe cualquier duda sobre los archivos o fórmulas de este tema, o usa una pregunta rápida abajo.";
+    box.appendChild(empty);
+    return;
+  }
+
+  messages.forEach((msg) => {
+    const row = document.createElement("div");
+    row.className = `chat-msg ${msg.role === "user" ? "chat-msg-user" : "chat-msg-assistant"}`;
+
+    const meta = document.createElement("div");
+    meta.className = "chat-msg-role";
+    meta.textContent = msg.role === "user" ? "Tú" : "Tutor IA";
+    row.appendChild(meta);
+
+    const body = document.createElement("div");
+    body.className = "chat-msg-body";
+    const lines = String(msg.content || "")
+      .replace(/\n+\s*([.,;:])(?=\s|$)/g, "$1")
+      .split(/\n+/);
+    lines.forEach((line) => {
+      const p = document.createElement("p");
+      p.textContent = line;
+      body.appendChild(p);
+    });
+    row.appendChild(body);
+
+    if (msg.role === "assistant" && msg.source_hint) {
+      const hint = document.createElement("div");
+      hint.className = "chat-msg-source";
+      hint.textContent = `Fuente: ${msg.source_hint}`;
+      row.appendChild(hint);
+    }
+
+    box.appendChild(row);
+    if (msg.role === "assistant") {
+      renderMath(body);
+    }
+  });
+  box.scrollTop = box.scrollHeight;
 }
 
 function renderSummary() {
@@ -904,6 +970,7 @@ function renderCurrentTopic() {
   renderMindMap();
   renderFlashcards();
   renderInteractiveSite();
+  renderChat();
   renderStudioBadges();
   if (state.quizView === "lobby") {
     $("quiz-lobby").classList.remove("hidden");
@@ -1379,10 +1446,12 @@ function wireEvents() {
   $("btn-select-all-sources").addEventListener("click", () => {
     (state.currentTopic?.sources || []).forEach((s) => state.selectedSourceIds.add(s.id));
     renderSources();
+    updateChatSourcesPill();
   });
   $("btn-select-none-sources").addEventListener("click", () => {
     state.selectedSourceIds.clear();
     renderSources();
+    updateChatSourcesPill();
   });
 
   $("file-input").addEventListener("change", (e) => uploadSelectedFiles(e.target.files));
@@ -1691,6 +1760,72 @@ function wireEvents() {
       showToast(err.message, "error");
     }
   });
+  const sendChatQuestion = async (rawText) => {
+    if (!state.currentTopic) return;
+    const message = String(rawText || "").trim();
+    if (!message) return;
+    const input = $("chat-input");
+    const sendBtn = $("btn-send-chat");
+    input.disabled = true;
+    sendBtn.disabled = true;
+    sendBtn.textContent = "Pensando...";
+    try {
+      setLoading(true, `Consultando a ${providerLabel()}...`);
+      const res = await api(`/api/topics/${state.currentTopic.id}/chat`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          message,
+          source_ids: getSelectedSourceIdsPayload(),
+        }),
+      });
+      input.value = "";
+      state.currentTopic.chat_messages = res.chat_messages || [];
+      renderChat();
+      if (res.fallback_model) {
+        showToast(`Respuesta lista (respaldo automático: ${res.fallback_model})`);
+      }
+    } catch (err) {
+      showToast(err.message, "error");
+    } finally {
+      setLoading(false);
+      input.disabled = false;
+      sendBtn.disabled = false;
+      sendBtn.textContent = "Enviar";
+      input.focus();
+    }
+  };
+
+  $("chat-form").addEventListener("submit", (e) => {
+    e.preventDefault();
+    sendChatQuestion($("chat-input").value);
+  });
+
+  $("chat-input").addEventListener("keydown", (e) => {
+    if (e.key === "Enter" && !e.shiftKey) {
+      e.preventDefault();
+      sendChatQuestion($("chat-input").value);
+    }
+  });
+
+  $("chat-suggestions").addEventListener("click", (e) => {
+    const chip = e.target.closest(".chat-chip");
+    if (!chip || $("btn-send-chat").disabled) return;
+    sendChatQuestion(chip.dataset.prompt || chip.textContent);
+  });
+
+  $("btn-clear-chat").addEventListener("click", async () => {
+    if (!state.currentTopic || !window.confirm("¿Borrar la conversación de este tema?")) return;
+    try {
+      await api(`/api/topics/${state.currentTopic.id}/chat`, { method: "DELETE" });
+      state.currentTopic.chat_messages = [];
+      renderChat();
+      showToast("Conversación borrada.");
+    } catch (err) {
+      showToast(err.message, "error");
+    }
+  });
+
   window.addEventListener("resize", () => {
     if (state.activeTab === "mindmap") {
       requestAnimationFrame(drawMindMapLinks);

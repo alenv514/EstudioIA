@@ -120,6 +120,15 @@ def init_db(db_path: Path | None = None) -> None:
                 html_content TEXT NOT NULL,
                 updated_at TEXT NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS chat_messages (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                topic_id INTEGER NOT NULL REFERENCES topics(id) ON DELETE CASCADE,
+                role TEXT NOT NULL,
+                content TEXT NOT NULL,
+                source_hint TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL
+            );
             """
         )
         _ensure_column(conn, "topics", "folder_name", "TEXT")
@@ -223,6 +232,10 @@ def get_topic_detail(topic_id: int) -> dict | None:
             "SELECT title, html_content, updated_at FROM interactive_sites WHERE topic_id = ?",
             (topic_id,),
         ).fetchone()
+        chat_rows = conn.execute(
+            "SELECT * FROM chat_messages WHERE topic_id = ? ORDER BY id ASC",
+            (topic_id,),
+        ).fetchall()
 
         cards_list = [dict(c) for c in cards]
         questions_list = [_decode_question_row(q) for q in questions]
@@ -246,6 +259,7 @@ def get_topic_detail(topic_id: int) -> dict | None:
         detail["recent_attempts"] = [dict(a) for a in attempts]
         detail["mind_map"] = mind_map
         detail["interactive_site"] = dict(site_row) if site_row else None
+        detail["chat_messages"] = [dict(m) for m in chat_rows]
         detail["mistakes_count"] = mistakes_count
         return detail
 
@@ -527,3 +541,34 @@ def save_interactive_site(topic_id: int, title: str, html_content: str) -> None:
             """,
             (topic_id, title.strip() or "Sitio interactivo", html_content, _now_iso()),
         )
+
+
+def add_chat_message(topic_id: int, role: str, content: str, source_hint: str = "") -> dict:
+    """Persist a single user or assistant chat message for a study topic."""
+    clean_role = role.strip().lower()
+    if clean_role not in {"user", "assistant"}:
+        raise ValueError("Rol de chat inválido.")
+    now = _now_iso()
+    with _session() as conn:
+        cur = conn.execute(
+            """
+            INSERT INTO chat_messages (topic_id, role, content, source_hint, created_at)
+            VALUES (?, ?, ?, ?, ?)
+            """,
+            (topic_id, clean_role, content.strip(), source_hint.strip(), now),
+        )
+        msg_id = int(cur.lastrowid)
+    return {
+        "id": msg_id,
+        "topic_id": topic_id,
+        "role": clean_role,
+        "content": content.strip(),
+        "source_hint": source_hint.strip(),
+        "created_at": now,
+    }
+
+
+def clear_chat_messages(topic_id: int) -> None:
+    """Delete all chat messages belonging to a topic."""
+    with _session() as conn:
+        conn.execute("DELETE FROM chat_messages WHERE topic_id = ?", (topic_id,))

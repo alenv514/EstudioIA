@@ -872,6 +872,103 @@ class AIServiceAndFlaskTests(unittest.TestCase):
         self.assertEqual(sw.status_code, 200)
         self.assertEqual(sw.get_json()["provider"], "nvidia")
 
+    def test_topic_chat_endpoint_uses_selected_sources_history_and_failover(self) -> None:
+        fake_models = FakeModelsAPI(
+            responses=[
+                {
+                    "reply": r"La molaridad es $$M = \frac{n}{V}$$ donde $n$ son moles y $V$ el volumen en litros.",
+                    "source_hint": "06_Estequiometria.pdf",
+                }
+            ],
+            error_by_model={},
+        )
+        # Second call hits Gemini 429 so backup NVIDIA handles multi-turn follow-up
+        call_state = {"count": 0}
+        orig_gen = fake_models.generate_content
+
+        def flaky_gemini_gen(model, contents, config):
+            call_state["count"] += 1
+            if call_state["count"] == 1:
+                return orig_gen(model, contents, config)
+            raise RuntimeError("429 RESOURCE_EXHAUSTED quota exceeded")
+
+        fake_models.generate_content = flaky_gemini_gen
+        nvidia_prompts = []
+
+        def fake_nvidia_requester(method, url, headers=None, json_body=None, timeout=60):
+            if url.endswith("/models"):
+                return SimpleNamespace(
+                    status_code=200,
+                    ok=True,
+                    text="",
+                    json=lambda: {"data": [{"id": "nvidia/nemotron-3.5-super-vl-120b-a12b"}]},
+                )
+            nvidia_prompts.append(json_body["messages"][1]["content"])
+            return SimpleNamespace(
+                status_code=200,
+                ok=True,
+                text="",
+                json=lambda: {
+                    "choices": [
+                        {
+                            "message": {
+                                "content": json.dumps(
+                                    {
+                                        "reply": r"Despejas los moles multiplicando: $n = M \cdot V$.",
+                                        "source_hint": "06_Estequiometria.pdf",
+                                    }
+                                )
+                            }
+                        }
+                    ]
+                },
+            )
+
+        flask_app = server.create_app(
+            ai_client_factory=lambda _k: FakeGenAIClient(fake_models),
+            nvidia_requester=fake_nvidia_requester,
+        )
+        client = flask_app.test_client()
+        client.post("/api/settings", json={"provider": "nvidia", "api_key": "nvapi-backup-1111"})
+        client.post("/api/settings", json={"provider": "gemini", "api_key": "AIzaPrimary2222"})
+
+        topic_id = client.post("/api/topics", json={"title": "Soluciones"}).get_json()["id"]
+        src1 = client.post(
+            f"/api/topics/{topic_id}/sources/text",
+            json={"title": "06_Estequiometria.pdf", "content": "M = n / V"},
+        ).get_json()["sources"][0]["id"]
+
+        empty_msg = client.post(f"/api/topics/{topic_id}/chat", json={"message": "   "})
+        self.assertEqual(empty_msg.status_code, 400)
+
+        r1 = client.post(
+            f"/api/topics/{topic_id}/chat",
+            json={"message": "¿Qué es la molaridad?", "source_ids": [src1]},
+        )
+        self.assertEqual(r1.status_code, 200)
+        b1 = r1.get_json()
+        self.assertEqual(len(b1["chat_messages"]), 2)
+        self.assertEqual(b1["assistant_message"]["source_hint"], "06_Estequiometria.pdf")
+        self.assertIn(r"\frac{n}{V}", b1["assistant_message"]["content"])
+
+        r2 = client.post(
+            f"/api/topics/{topic_id}/chat",
+            json={"message": "¿Y cómo despejo n?", "source_ids": [src1]},
+        )
+        self.assertEqual(r2.status_code, 200)
+        b2 = r2.get_json()
+        self.assertEqual(b2["fallback_model"], "NVIDIA (nvidia/nemotron-3.5-super-vl-120b-a12b)")
+        self.assertEqual(len(b2["chat_messages"]), 4)
+        self.assertIn("¿Qué es la molaridad?", nvidia_prompts[0])
+
+        clr = client.delete(f"/api/topics/{topic_id}/chat")
+        self.assertEqual(clr.status_code, 200)
+        self.assertEqual(client.get(f"/api/topics/{topic_id}").get_json()["topic"]["chat_messages"], [])
+
+        html = client.get("/").get_data(as_text=True)
+        self.assertIn('data-tab="chat"', html)
+        self.assertIn('id="tab-chat"', html)
+
 
 if __name__ == "__main__":
     unittest.main()
