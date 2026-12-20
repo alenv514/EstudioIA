@@ -21,6 +21,8 @@ NVIDIA_FAST_FALLBACKS = (
 )
 MAX_MODEL_FALLBACK_ATTEMPTS = 3
 NVIDIA_MAX_TEXT_CHARS = 70000
+TOOLS_MAX_TEXT_CHARS = 28000
+PDF_TEXT_ENOUGH_CHARS = 120
 CHAT_MAX_CONTEXT_CHARS = 12000
 CHAT_CHUNK_CHARS = 1000
 CHAT_MAX_TOKENS = 2048
@@ -971,6 +973,74 @@ def _gemini_generate_with_fallback(
     )
 
 
+def _sample_proportional_text(text: str, quota_chars: int) -> str:
+    if len(text) <= quota_chars:
+        return text
+    if quota_chars < 600:
+        return text[:quota_chars].rstrip()
+    usable = max(300, quota_chars - 18)
+    head_len = int(usable * 0.40)
+    mid_len = int(usable * 0.30)
+    tail_len = usable - head_len - mid_len
+    mid_start = max(head_len, (len(text) - mid_len) // 2)
+    head = text[:head_len].rstrip()
+    mid = text[mid_start : mid_start + mid_len].strip()
+    tail = text[len(text) - tail_len :].lstrip()
+    return f"{head}\n\n[...]\n\n{mid}\n\n[...]\n\n{tail}"
+
+
+def _compact_sources_for_tools(sources: list[dict]) -> list[dict]:
+    if not sources:
+        raise AIUserError("Primero agrega al menos un texto, PDF o imagen al tema.")
+
+    text_entries: list[tuple[int, str, str]] = []
+    passthrough: list[tuple[int, dict]] = []
+
+    for idx, src in enumerate(sources):
+        kind = src.get("kind", "text")
+        filename = src.get("filename", "material")
+        extracted_text = (src.get("extracted_text") or "").strip()
+        stored_path = src.get("stored_path")
+        has_binary = bool(stored_path and Path(stored_path).is_file())
+        if kind == "image":
+            passthrough.append((idx, src))
+            continue
+        if kind == "pdf" and len(extracted_text) < PDF_TEXT_ENOUGH_CHARS and has_binary:
+            passthrough.append((idx, src))
+            continue
+        if extracted_text:
+            text_entries.append((idx, filename, extracted_text))
+
+    if not text_entries:
+        return [s for _i, s in passthrough]
+
+    remaining = list(range(len(text_entries)))
+    budget = TOOLS_MAX_TEXT_CHARS
+    quotas: dict[int, int] = {}
+
+    while remaining:
+        share = max(400, budget // len(remaining))
+        small = [i for i in remaining if len(text_entries[i][2]) <= share]
+        if not small:
+            base, rem = divmod(max(0, budget), len(remaining))
+            for offset, i in enumerate(remaining):
+                quotas[i] = max(400, base + (1 if offset < rem else 0))
+            break
+        for i in small:
+            quotas[i] = len(text_entries[i][2])
+            budget -= quotas[i]
+        small_set = set(small)
+        remaining = [i for i in remaining if i not in small_set]
+
+    compacted: list[tuple[int, dict]] = []
+    for i, (orig_idx, filename, extracted_text) in enumerate(text_entries):
+        sampled = _sample_proportional_text(extracted_text, quotas[i])
+        compacted.append((orig_idx, {"kind": "text", "filename": filename, "extracted_text": sampled}))
+
+    merged = sorted([*compacted, *passthrough], key=lambda item: item[0])
+    return [src for _idx, src in merged]
+
+
 def _run_topic_generation(
     api_key: str,
     model_name: str,
@@ -984,13 +1054,16 @@ def _run_topic_generation(
     fallback_used: list[str] | None = None,
     system_instruction: str = STUDY_SYSTEM_INSTRUCTION,
     max_tokens: int = 8192,
+    compact_for_tools: bool = True,
 ):
     resolved = _resolve_provider(api_key, provider)
+    clean_key = _require_key(api_key, resolved)
+    effective_sources = _compact_sources_for_tools(sources) if compact_for_tools else sources
     if resolved == "nvidia":
         return _nvidia_generate_structured(
-            api_key,
+            clean_key,
             model_name,
-            sources,
+            effective_sources,
             prompt_text,
             schema,
             temperature,
@@ -1000,11 +1073,10 @@ def _run_topic_generation(
             max_tokens=max_tokens,
         )
 
-    clean_key = _require_key(api_key, "gemini")
     client = (client_factory or _default_client_factory)(clean_key)
     uploaded_names: list[str] = []
     try:
-        contents, uploaded_names = _build_source_contents(client, sources, prompt_text)
+        contents, uploaded_names = _build_source_contents(client, effective_sources, prompt_text)
         return _gemini_generate_with_fallback(
             client,
             model_name,
@@ -1494,4 +1566,5 @@ def answer_topic_question(
         fallback_used=fallback_used,
         system_instruction=CHAT_STRICT_SYSTEM_INSTRUCTION,
         max_tokens=CHAT_MAX_TOKENS,
+        compact_for_tools=False,
     )

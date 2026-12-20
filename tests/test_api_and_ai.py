@@ -1047,6 +1047,78 @@ class AIServiceAndFlaskTests(unittest.TestCase):
         self.assertLessEqual(len(nv_user_prompt), 16500)
         self.assertLessEqual(nv_payloads[0]["max_tokens"], 2500)
 
+    def test_all_study_tools_compact_and_share_budget_across_multiple_large_pdfs(self) -> None:
+        pdf_path = Path(self.temp_dir.name) / "sample.pdf"
+        pdf_path.write_bytes(b"%PDF-1.4\n%%EOF")
+
+        def make_large_pdf(tag: str) -> str:
+            head = f"INICIO_{tag}: conceptos básicos.\n\n"
+            filler = (f"Contenido extenso de estudio sobre {tag} para examen de admisión. " * 650).strip()
+            tail = f"\n\nFINAL_{tag}: fórmula clave $$F_{tag} = \\frac{{a}}{{b}}$$."
+            return head + filler + tail
+
+        sources = [
+            {"kind": "pdf", "filename": f"0{i}_Tema_{i}.pdf", "stored_path": str(pdf_path), "extracted_text": make_large_pdf(f"T{i}")}
+            for i in range(1, 5)
+        ]
+
+        fake_models = FakeModelsAPI(
+            responses=[
+                {"overview": "OK", "key_points": ["K"], "formulas": [], "study_tips": ["T"]},
+                {"cards": [{"front": "F", "back": "B", "source_hint": "04_Tema_4.pdf"}]},
+                {"questions": [{"q_type": "short", "question": "Q", "options": [], "correct_answer": "A", "explanation": "E", "source_hint": "04_Tema_4.pdf"}]},
+                {"center_topic": "C", "center_summary": "S", "branches": [{"title": "B1", "summary": "BS", "nodes": [{"title": "L1", "detail": "D", "keywords": ["K"]}]}]},
+                {"title": "Site", "html_content": "<html><head></head><body>OK</body></html>"},
+            ]
+        )
+        fake_files = FakeFilesAPI()
+        cf = lambda _k: FakeGenAIClient(fake_models, fake_files)
+
+        ai_service.generate_summary("AIzaFake", "gemini-2.5-flash", "General", sources, client_factory=cf)
+        ai_service.generate_flashcards("AIzaFake", "gemini-2.5-flash", "General", sources, client_factory=cf)
+        ai_service.generate_quiz("AIzaFake", "gemini-2.5-flash", "General", sources, client_factory=cf)
+        ai_service.generate_mind_map("AIzaFake", "gemini-2.5-flash", "General", sources, client_factory=cf)
+        ai_service.generate_interactive_site("AIzaFake", "gemini-2.5-flash", "General", sources, client_factory=cf)
+
+        self.assertEqual(len(fake_models.calls), 5)
+        self.assertEqual(fake_files.uploads, [])
+        for call in fake_models.calls:
+            self.assertTrue(all(isinstance(part, str) for part in call["contents"]))
+            joined = "\n".join(call["contents"])
+            self.assertLessEqual(len(joined), 32000)
+            for i in range(1, 5):
+                self.assertIn(f"0{i}_Tema_{i}.pdf", joined)
+                self.assertIn(f"FINAL_T{i}", joined)
+
+        nv_prompts = []
+
+        def fake_nv(method, url, headers=None, json_body=None, timeout=60):
+            nv_prompts.append(json_body["messages"][1]["content"])
+            return SimpleNamespace(
+                status_code=200,
+                ok=True,
+                text="",
+                json=lambda: {
+                    "choices": [
+                        {"message": {"content": json.dumps({"overview": "NV", "key_points": ["K"], "formulas": [], "study_tips": ["T"]})}}
+                    ]
+                },
+            )
+
+        out = ai_service.generate_summary(
+            "nvapi-fake-1",
+            "nvidia/nemotron-3.5-super-vl-120b-a12b",
+            "General",
+            sources,
+            provider="nvidia",
+            nvidia_requester=fake_nv,
+        )
+        self.assertEqual(out.overview, "NV")
+        self.assertLessEqual(len(nv_prompts[0]), 33000)
+        for i in range(1, 5):
+            self.assertIn(f"0{i}_Tema_{i}.pdf", nv_prompts[0])
+            self.assertIn(f"FINAL_T{i}", nv_prompts[0])
+
 
 if __name__ == "__main__":
     unittest.main()
