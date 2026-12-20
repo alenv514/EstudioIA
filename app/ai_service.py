@@ -1,5 +1,6 @@
 import base64
 import json
+import re
 from pathlib import Path
 from typing import Callable, Literal
 
@@ -45,6 +46,18 @@ NVIDIA_THINKING_TOGGLE_MODELS = (
     "kimi",
 )
 
+MATH_FORMAT_RULE = (
+    "Regla obligatoria para fórmulas matemáticas y químicas: "
+    "Escribe siempre ecuaciones, divisiones, concentraciones, reacciones y exponentes en LaTeX válido usando "
+    "$...$ (en línea) o $$...$$ (centrado). Usa \\frac{numerador}{denominador} para todas las fracciones "
+    "(nunca barras simples a/b en fórmulas), subíndices y superíndices claros (ej. $[\\text{H}_3\\text{O}^+]$, "
+    "$\\text{NaHCO}_3$, $\\rightarrow$, $\\rightleftharpoons$, $$M = \\frac{n}{V}$$, "
+    "$$\\text{pH} = -\\log[\\text{H}^+]$$). "
+    "Dentro de cadenas JSON recuerda duplicar la barra invertida (\\\\frac, \\\\text, \\\\log, \\\\rightarrow). "
+    "Siempre que menciones o evalúes una fórmula, explica claramente cómo se utiliza, qué representa cada variable "
+    "y cómo aplicarla o despejarla paso a paso."
+)
+
 STUDY_SYSTEM_INSTRUCTION = (
     "Eres un tutor experto de estudio que habla en español claro y didáctico. "
     "Analizas apuntes, PDFs e imágenes proporcionadas por el estudiante. "
@@ -52,7 +65,8 @@ STUDY_SYSTEM_INSTRUCTION = (
     "e indica la referencia en source_hint. "
     "Si las fuentes son un temario o imagen con lista de temas/reglas de examen (por ejemplo unidades, "
     "cantidad de preguntas o 'calculadora no permitida'), desarrolla contenido educativo preciso y completo "
-    "sobre esos temas y respeta las reglas del examen indicadas."
+    "sobre esos temas y respeta las reglas del examen indicadas. "
+    + MATH_FORMAT_RULE
 )
 
 
@@ -60,11 +74,33 @@ class AIUserError(RuntimeError):
     """Error safe to show directly to the desktop user in Spanish."""
 
 
+class FormulaGuideItem(BaseModel):
+    """Formula with variable meanings and step-by-step usage instructions."""
+
+    name: str = Field(description="Nombre corto de la fórmula o ecuación (ej. Molaridad, Escala de pH).")
+    formula_latex: str = Field(
+        description="Fórmula en LaTeX con $$...$$ usando \\frac{}{} para divisiones y subíndices/superíndices (ej. $$M = \\frac{n}{V}$$)."
+    )
+    variables: list[str] = Field(
+        description="Lista con el significado y unidades de cada símbolo o variable (ej. '$n$: moles de soluto (mol)')."
+    )
+    how_to_use: str = Field(
+        description="Explicación paso a paso de cuándo y cómo usar o despejar la fórmula para resolver problemas."
+    )
+    example: str = Field(
+        description="Ejemplo numérico o químico corto resuelto paso a paso mostrando la sustitución en $$...$$ o $...$."
+    )
+
+
 class StudySummaryOutput(BaseModel):
     """Structured key-concepts summary returned by AI."""
 
-    overview: str = Field(description="Resumen general claro del tema en 1 o 2 párrafos.")
+    overview: str = Field(description="Resumen general claro del tema en 1 o 2 párrafos usando $...$ para fórmulas.")
     key_points: list[str] = Field(description="Lista de 5 a 10 puntos clave esenciales para el examen.")
+    formulas: list[FormulaGuideItem] = Field(
+        default_factory=list,
+        description="Fórmulas clave del tema con explicación de variables, cómo usarlas paso a paso y ejemplo resuelto; [] si no aplica ninguna fórmula.",
+    )
     study_tips: list[str] = Field(description="Lista de 2 a 4 consejos prácticos o errores comunes a evitar.")
 
 
@@ -340,6 +376,87 @@ def _require_key(api_key: str, provider: str) -> str:
     return clean_key
 
 
+_TEX_T_SUFFIX = re.compile(r"^(?:ext|frac|imes|heta|au|riangle|ilde|op|an(?![A-Za-z])|o(?![A-Za-z]))")
+_TEX_N_SUFFIX = re.compile(r"^(?:eq(?![A-Za-z])|abla(?![A-Za-z])|ot(?![A-Za-z])|u(?![A-Za-z])|i(?![A-Za-z])|mid(?![A-Za-z])|ewline(?![A-Za-z]))")
+_HEX4 = re.compile(r"^[0-9a-fA-F]{4}")
+_CTRL_RESTORE_RULES = (
+    (re.compile(r"\x0c(?=[A-Za-z])"), r"\\f"),
+    (re.compile(r"\x08(?=[A-Za-z])"), r"\\b"),
+    (re.compile(r"\r(?=[A-Za-z])"), r"\\r"),
+    (re.compile(r"\t(?=(?:ext|frac|imes|heta|au|riangle|ilde|op|an(?![A-Za-z])|o(?![A-Za-z])))"), r"\\t"),
+)
+
+
+def _repair_latex_in_json_text(raw: str) -> str:
+    out: list[str] = []
+    in_string = False
+    i = 0
+    n = len(raw)
+    while i < n:
+        ch = raw[i]
+        if not in_string:
+            out.append(ch)
+            if ch == '"':
+                in_string = True
+            i += 1
+            continue
+
+        if ch == '"':
+            out.append(ch)
+            in_string = False
+            i += 1
+            continue
+
+        if ch != "\\":
+            out.append(ch)
+            i += 1
+            continue
+
+        if i + 1 >= n:
+            out.append(ch)
+            i += 1
+            continue
+
+        nxt = raw[i + 1]
+        if nxt == "\\":
+            out.append("\\\\")
+            i += 2
+        elif nxt in ('"', "/"):
+            out.append("\\" + nxt)
+            i += 2
+        elif nxt == "u" and _HEX4.match(raw[i + 2 : i + 6]):
+            out.append(raw[i : i + 6])
+            i += 6
+        elif nxt in ("f", "b"):
+            out.append("\\\\" + nxt)
+            i += 2
+        elif nxt == "r":
+            out.append("\\\\r" if (i + 2 < n and raw[i + 2].isalpha()) else "\\r")
+            i += 2
+        elif nxt == "t":
+            out.append("\\\\t" if _TEX_T_SUFFIX.match(raw[i + 2 :]) else "\\t")
+            i += 2
+        elif nxt == "n":
+            out.append("\\\\n" if _TEX_N_SUFFIX.match(raw[i + 2 :]) else "\\n")
+            i += 2
+        else:
+            out.append("\\\\" + nxt)
+            i += 2
+    return "".join(out)
+
+
+def _restore_latex_controls(value):
+    if isinstance(value, str):
+        for pattern, repl in _CTRL_RESTORE_RULES:
+            value = pattern.sub(repl, value)
+        return value
+    if isinstance(value, list):
+        return [_restore_latex_controls(item) for item in value]
+    if isinstance(value, dict):
+        return {k: _restore_latex_controls(v) for k, v in value.items()}
+    return value
+
+
 def _parse_json_with_schema(raw_text: str, schema):
     text = (raw_text or "").strip()
     if text.startswith("```"):
@@ -349,14 +466,30 @@ def _parse_json_with_schema(raw_text: str, schema):
         if lines and lines[-1].strip() == "```":
             lines = lines[:-1]
         text = "\n".join(lines).strip()
-    try:
-        return schema.model_validate_json(text)
-    except Exception:
-        start = text.find("{")
-        end = text.rfind("}")
-        if start != -1 and end > start:
-            return schema.model_validate_json(text[start : end + 1])
-        raise
+
+    candidates = [text]
+    start = text.find("{")
+    end = text.rfind("}")
+    if start != -1 and end > start:
+        sliced = text[start : end + 1]
+        if sliced != text:
+            candidates.append(sliced)
+
+    last_exc: Exception | None = None
+    for candidate in candidates:
+        repaired = _repair_latex_in_json_text(candidate)
+        try:
+            data = json.loads(repaired)
+            return schema.model_validate(_restore_latex_controls(data))
+        except Exception as exc:
+            last_exc = exc
+            try:
+                return schema.model_validate_json(repaired)
+            except Exception as exc2:
+                last_exc = exc2
+    if last_exc is not None:
+        raise last_exc
+    raise ValueError("Respuesta JSON vacía.")
 
 
 def _nvidia_list_models(api_key: str, requester: Callable | None = None) -> list[str]:
@@ -745,7 +878,11 @@ def generate_summary(
     prompt = (
         f"Tema de estudio: '{topic_title}'. "
         "Genera un resumen clave bien organizado para preparar una prueba: "
-        "una visión general clara, entre 5 y 10 puntos clave esenciales y 2 a 4 consejos de estudio."
+        "una visión general clara, entre 5 y 10 puntos clave esenciales y 2 a 4 consejos de estudio. "
+        "Si el tema incluye fórmulas matemáticas, físicas, estequiométricas o ecuaciones químicas (como pH, molaridad, "
+        "balanceo, porcentajes, constantes, etc.), llénalas obligatoriamente en 'formulas' con formato LaTeX en $$...$$ "
+        "usando \\frac{}{} para toda fracción, explicando el significado y unidad de cada variable, cómo usar o despejar "
+        "la fórmula paso a paso y un ejemplo resuelto."
     )
     return _run_topic_generation(
         api_key,
@@ -777,7 +914,9 @@ def generate_flashcards(
     prompt = (
         f"Tema de estudio: '{topic_title}'. "
         f"Crea exactamente {safe_count} tarjetas de estudio (flashcards) útiles para memorizar y comprender "
-        "conceptos clave, fórmulas, definiciones o procesos importantes para una prueba."
+        "conceptos clave, fórmulas, definiciones o procesos importantes para una prueba. "
+        "Para tarjetas con fórmulas, muestra la ecuación bien formateada con LaTeX ($...$ o $$...$$ usando \\frac{}{}) "
+        "y en el reverso explica cómo se utiliza, qué significa cada variable y cuándo aplicarla."
     )
     result = _run_topic_generation(
         api_key,
@@ -816,7 +955,9 @@ def generate_quiz(
     prompt = (
         f"Tema de estudio: '{topic_title}'. "
         f"Genera {safe_count} preguntas tipo prueba de nivel examen. {mix_rule} "
-        "Asegúrate de que en 'mcq', correct_answer coincida exactamente con una de las 4 opciones."
+        "Asegúrate de que en 'mcq', correct_answer coincida exactamente con una de las 4 opciones. "
+        "Formatea toda fórmula o expresión matemática/química con LaTeX ($...$ con \\frac{}{} y subíndices), "
+        "y en 'explanation' muestra paso a paso cómo se usa o sustituye la fórmula cuando aplique."
     )
     result = _run_topic_generation(
         api_key,
@@ -909,7 +1050,8 @@ def generate_mind_map(
         f"Tema de estudio: '{topic_title}'. "
         "Construye un mapa mental jerárquico claro para estudiar una prueba: "
         "define el nodo central, entre 3 y 6 ramas principales y 2 a 5 subtemas por rama con explicación corta "
-        "y palabras clave relevantes."
+        "y palabras clave relevantes. Si hay fórmulas o reacciones clave, escríbelas con LaTeX ($...$ con \\frac{}{}) "
+        "y explica en 'detail' cómo se aplica la fórmula y qué representa cada símbolo."
     )
     return _run_topic_generation(
         api_key,
@@ -925,6 +1067,15 @@ def generate_mind_map(
     )
 
 
+_FRAC_HELPER_CSS = (
+    "<style>"
+    ".frac{display:inline-flex;flex-direction:column;align-items:center;vertical-align:middle;margin:0 3px;line-height:1.15}"
+    ".frac .num{border-bottom:1.5px solid currentColor;padding:0 4px 2px}"
+    ".frac .den{padding:2px 4px 0}"
+    "</style>"
+)
+
+
 def _strip_code_fences(raw_html: str) -> str:
     text = (raw_html or "").strip()
     if text.startswith("```"):
@@ -935,7 +1086,9 @@ def _strip_code_fences(raw_html: str) -> str:
             lines = lines[:-1]
         text = "\n".join(lines).strip()
     if "<html" not in text.lower():
-        return f"<!DOCTYPE html><html lang='es'><head><meta charset='UTF-8'></head><body>{text}</body></html>"
+        text = f"<!DOCTYPE html><html lang='es'><head><meta charset='UTF-8'></head><body>{text}</body></html>"
+    if 'class="frac"' in text and ".frac" not in text and "</head>" in text.lower():
+        text = re.sub(r"</head>", f"{_FRAC_HELPER_CSS}</head>", text, count=1, flags=re.IGNORECASE)
     return text
 
 
@@ -957,7 +1110,15 @@ def generate_interactive_site(
         "Usa una paleta visual limpia en Rosado (#db2777 / #fce7f3), Blanco (#ffffff / #fff8fa) y Verde (#16a34a / #dcfce7). "
         "Incluye secciones claras según las fuentes: pestañas o filtros por subtema, tarjetas desplegables (acordeones) "
         "para definiciones/procesos, una tabla comparativa o pasos visuales y 3 a 5 mini preguntas interactivas de autoevaluación "
-        "con retroalimentación inmediata en JavaScript. No uses alert() ni prompt()."
+        "con retroalimentación inmediata en JavaScript. No uses alert() ni prompt(). "
+        "MUY IMPORTANTE SOBRE FÓRMULAS EN ESTE HTML: como no hay librerías externas en el HTML descargado, "
+        "NO dejes sintaxis LaTeX cruda como $...$, $$...$$ ni \\frac{}{} en el HTML. En su lugar, representa TODAS las fracciones "
+        "apiladas con HTML y CSS puro usando "
+        "<span class=\"frac\"><span class=\"num\">numerador</span><span class=\"den\">denominador</span></span> "
+        "(.frac{display:inline-flex;flex-direction:column;align-items:center;vertical-align:middle} "
+        "y .num con border-bottom), usa <sub> y <sup> para subíndices/superíndices químicos (ej. H<sub>3</sub>O<sup>+</sup>, NaHCO<sub>3</sub>) "
+        "y flechas Unicode (→, ⇌). Si el tema tiene fórmulas, agrega una sección destacada 'Fórmulas clave y cómo usarlas' "
+        "con variables, pasos para aplicar cada fórmula y un ejemplo resuelto."
     )
     result = _run_topic_generation(
         api_key,

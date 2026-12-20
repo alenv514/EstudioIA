@@ -57,6 +57,25 @@ async function api(url, options = {}) {
   return body;
 }
 
+function renderMath(rootEl) {
+  if (!rootEl || typeof window.renderMathInElement !== "function") return;
+  try {
+    window.renderMathInElement(rootEl, {
+      delimiters: [
+        { left: "$$", right: "$$", display: true },
+        { left: "$", right: "$", display: false },
+        { left: "\\(", right: "\\)", display: false },
+        { left: "\\[", right: "\\]", display: true },
+      ],
+      throwOnError: false,
+      strict: false,
+      trust: false,
+    });
+  } catch (err) {
+    console.warn("KaTeX render error:", err);
+  }
+}
+
 function showToast(message, type = "ok") {
   const el = $("toast-banner");
   el.textContent = message;
@@ -328,6 +347,66 @@ function renderSummary() {
     box.append(h4, ul);
   }
 
+  if (summary.formulas?.length) {
+    const h4 = document.createElement("h4");
+    h4.textContent = "Fórmulas clave y cómo usarlas";
+    const list = document.createElement("div");
+    list.className = "formula-list";
+    summary.formulas.forEach((item) => {
+      const card = document.createElement("div");
+      card.className = "formula-card";
+
+      const title = document.createElement("div");
+      title.className = "formula-card-title";
+      title.textContent = item.name || "Fórmula";
+      card.appendChild(title);
+
+      if (item.formula_latex) {
+        const mathBox = document.createElement("div");
+        mathBox.className = "formula-math-box";
+        mathBox.textContent = item.formula_latex;
+        card.appendChild(mathBox);
+      }
+
+      if (item.variables?.length) {
+        const varLabel = document.createElement("div");
+        varLabel.className = "formula-subtitle";
+        varLabel.textContent = "Qué significa cada símbolo";
+        const varList = document.createElement("ul");
+        varList.className = "formula-var-list";
+        item.variables.forEach((v) => {
+          const li = document.createElement("li");
+          li.textContent = v;
+          varList.appendChild(li);
+        });
+        card.append(varLabel, varList);
+      }
+
+      if (item.how_to_use) {
+        const useLabel = document.createElement("div");
+        useLabel.className = "formula-subtitle";
+        useLabel.textContent = "Cómo se utiliza";
+        const useText = document.createElement("p");
+        useText.className = "formula-use";
+        useText.textContent = item.how_to_use;
+        card.append(useLabel, useText);
+      }
+
+      if (item.example) {
+        const exLabel = document.createElement("div");
+        exLabel.className = "formula-subtitle";
+        exLabel.textContent = "Ejemplo resuelto";
+        const exText = document.createElement("p");
+        exText.className = "formula-example";
+        exText.textContent = item.example;
+        card.append(exLabel, exText);
+      }
+
+      list.appendChild(card);
+    });
+    box.append(h4, list);
+  }
+
   if (summary.study_tips?.length) {
     const h4 = document.createElement("h4");
     h4.textContent = "Consejos para la prueba";
@@ -339,6 +418,8 @@ function renderSummary() {
     });
     box.append(h4, ul);
   }
+
+  renderMath(box);
 }
 
 function showMindMapDetail(node, kindLabel) {
@@ -354,6 +435,9 @@ function showMindMapDetail(node, kindLabel) {
     span.textContent = kw;
     kwBox.appendChild(span);
   });
+  renderMath($("mm-detail-title"));
+  renderMath($("mm-detail-body"));
+  renderMath(kwBox);
 }
 
 function setMindMapNodeContent(btn, titleText, descText = "") {
@@ -504,6 +588,7 @@ function renderMindMap() {
   });
 
   tree.appendChild(branchesWrap);
+  renderMath(tree);
   if (!state.selectedMindMapNode) {
     showMindMapDetail(mm, "Tema central");
   }
@@ -633,6 +718,7 @@ function renderFlashcards() {
   $("flashcard-side-label").textContent = state.cardFlipped ? "RESPUESTA" : "PREGUNTA";
   $("flashcard-text").textContent = state.cardFlipped ? card.back : card.front;
   $("flashcard-hint").textContent = card.source_hint ? `Fuente: ${card.source_hint}` : "";
+  renderMath(box);
 }
 
 function renderQuizLobby() {
@@ -773,6 +859,7 @@ function renderQuizQuestion() {
       const btn = document.createElement("button");
       btn.type = "button";
       btn.className = "quiz-option-btn";
+      btn.dataset.optionValue = optionText;
       btn.textContent = optionText;
       btn.addEventListener("click", () => submitQuizAnswer(optionText, btn));
       optBox.appendChild(btn);
@@ -780,6 +867,8 @@ function renderQuizQuestion() {
   } else {
     $("quiz-short-box").classList.remove("hidden");
   }
+  renderMath($("quiz-question-text"));
+  renderMath(optBox);
 }
 
 async function submitQuizAnswer(answerText, clickedBtn = null) {
@@ -804,7 +893,7 @@ async function submitQuizAnswer(answerText, clickedBtn = null) {
     } else if (clickedBtn) {
       clickedBtn.classList.add("wrong");
       document.querySelectorAll(".quiz-option-btn").forEach((b) => {
-        if (b.textContent.trim().toLowerCase() === res.correct_answer.trim().toLowerCase()) {
+        if ((b.dataset.optionValue ?? b.textContent).trim().toLowerCase() === res.correct_answer.trim().toLowerCase()) {
           b.classList.add("correct");
         }
       });
@@ -817,6 +906,7 @@ async function submitQuizAnswer(answerText, clickedBtn = null) {
     $("quiz-feedback-source").textContent = res.source_hint ? `Referencia: ${res.source_hint}` : "";
     $("btn-next-question").textContent =
       session.index + 1 >= session.items.length ? "Ver resultado" : "Siguiente pregunta";
+    renderMath(fb);
   } catch (err) {
     showToast(err.message, "error");
     document.querySelectorAll(".quiz-option-btn").forEach((b) => (b.disabled = false));

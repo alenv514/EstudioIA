@@ -717,6 +717,83 @@ class AIServiceAndFlaskTests(unittest.TestCase):
             )
         self.assertEqual(chat_models_tried, ["nvidia/nemotron-3.5-super-vl-120b-a12b"])
 
+    def test_json_parser_recovers_unescaped_latex_fractions_and_symbols(self) -> None:
+        malformed_json = (
+            '{"overview": "Concentración $M = \\frac{n}{V}$ con $\\text{pH} = -\\log[\\text{H}^+]$ '
+            'y reacción $A \\rightarrow B$ usando $\\beta \\cdot \\sqrt{x}$ y \\neq.",\n'
+            '"key_points": ["Usa $$\\frac{C_1 V_1}{C_2}$$ paso a paso"],\n'
+            '"formulas": [{"name": "Molaridad", "formula_latex": "$$M = \\frac{n}{V}$$", '
+            '"variables": ["$n$: moles", "$V$: volumen"], '
+            '"how_to_use": "Divide $n$ entre $V$ en litros.", '
+            '"example": "$$M = \\frac{2}{0.5} = 4$$"}],\n'
+            '"study_tips": ["Comprueba unidades."]}'
+        )
+        # Simulate literal single-backslash LaTeX emitted inside JSON string values
+        raw_model_text = malformed_json.replace("\\\\", "\\")
+        parsed = ai_service._parse_json_with_schema(raw_model_text, ai_service.StudySummaryOutput)
+        self.assertIn(r"\frac{n}{V}", parsed.overview)
+        self.assertIn(r"\text{pH}", parsed.overview)
+        self.assertIn(r"\log", parsed.overview)
+        self.assertIn(r"\rightarrow", parsed.overview)
+        self.assertIn(r"\beta", parsed.overview)
+        self.assertIn(r"\sqrt{x}", parsed.overview)
+        self.assertEqual(parsed.formulas[0].name, "Molaridad")
+        self.assertEqual(parsed.formulas[0].formula_latex, r"$$M = \frac{n}{V}$$")
+
+    def test_summary_formulas_roundtrip_and_backward_compatibility(self) -> None:
+        fake_models = FakeModelsAPI(
+            responses=[
+                {
+                    "overview": "Resumen de pH.",
+                    "key_points": ["El agua pura tiene pH 7."],
+                    "formulas": [
+                        {
+                            "name": "Definición de pH",
+                            "formula_latex": r"$$\text{pH} = -\log[\text{H}^+]$$",
+                            "variables": [r"$[\text{H}^+]$: concentración molar de protones (mol/L)"],
+                            "how_to_use": "Sustituye la concentración en mol/L y calcula el logaritmo negativo.",
+                            "example": r"Si $[\text{H}^+] = 10^{-3}$, entonces $\text{pH} = 3$.",
+                        }
+                    ],
+                    "study_tips": ["Recuerda que a menor pH, mayor acidez."],
+                }
+            ]
+        )
+        flask_app = server.create_app(ai_client_factory=lambda _k: FakeGenAIClient(fake_models))
+        client = flask_app.test_client()
+        client.post("/api/settings", json={"api_key": "AIzaFake", "model_name": "gemini-2.5-flash"})
+        topic_id = client.post("/api/topics", json={"title": "Ácidos y Bases"}).get_json()["id"]
+        client.post(f"/api/topics/{topic_id}/sources/text", json={"title": "pH", "content": "pH = -log[H+]"})
+
+        res = client.post(f"/api/topics/{topic_id}/generate/summary", json={})
+        self.assertEqual(res.status_code, 200)
+        summary = res.get_json()["summary"]
+        self.assertEqual(len(summary["formulas"]), 1)
+        self.assertEqual(summary["formulas"][0]["name"], "Definición de pH")
+        self.assertEqual(summary["formulas"][0]["formula_latex"], r"$$\text{pH} = -\log[\text{H}^+]$$")
+
+        legacy_topic_id = db.create_topic("Legado", "")
+        db.save_summary(legacy_topic_id, json.dumps({"overview": "Viejo", "key_points": ["K"], "study_tips": ["T"]}))
+        legacy_detail = client.get(f"/api/topics/{legacy_topic_id}").get_json()["topic"]
+        self.assertEqual(legacy_detail["summary"]["formulas"], [])
+
+    def test_katex_vendor_assets_are_linked_and_served_offline(self) -> None:
+        flask_app = server.create_app()
+        client = flask_app.test_client()
+        html = client.get("/").get_data(as_text=True)
+        self.assertIn("/static/vendor/katex/katex.min.css", html)
+        self.assertIn("/static/vendor/katex/katex.min.js", html)
+        self.assertIn("/static/vendor/katex/auto-render.min.js", html)
+
+        for asset_path in (
+            "/static/vendor/katex/katex.min.css",
+            "/static/vendor/katex/katex.min.js",
+            "/static/vendor/katex/auto-render.min.js",
+        ):
+            resp = client.get(asset_path)
+            self.assertEqual(resp.status_code, 200, msg=f"Missing offline asset {asset_path}")
+            resp.close()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -18,9 +18,11 @@ def _parse_summary_payload(summary_row: dict | None) -> dict | None:
     try:
         parsed = json.loads(raw)
         if isinstance(parsed, dict) and "overview" in parsed:
+            formulas = parsed.get("formulas")
             return {
                 "overview": str(parsed.get("overview", "")),
                 "key_points": list(parsed.get("key_points", [])),
+                "formulas": list(formulas) if isinstance(formulas, list) else [],
                 "study_tips": list(parsed.get("study_tips", [])),
                 "updated_at": updated_at,
             }
@@ -29,6 +31,7 @@ def _parse_summary_payload(summary_row: dict | None) -> dict | None:
     return {
         "overview": raw,
         "key_points": [],
+        "formulas": [],
         "study_tips": [],
         "updated_at": updated_at,
     }
