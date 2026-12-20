@@ -1,6 +1,8 @@
 import base64
 import json
+import math
 import re
+import unicodedata
 from pathlib import Path
 from typing import Callable, Literal
 
@@ -19,6 +21,86 @@ NVIDIA_FAST_FALLBACKS = (
 )
 MAX_MODEL_FALLBACK_ATTEMPTS = 3
 NVIDIA_MAX_TEXT_CHARS = 70000
+CHAT_MAX_CONTEXT_CHARS = 12000
+CHAT_CHUNK_CHARS = 1000
+CHAT_MAX_TOKENS = 2048
+_CHAT_STOPWORDS = frozenset(
+    {
+        "al",
+        "algo",
+        "como",
+        "con",
+        "cual",
+        "cuales",
+        "cuando",
+        "de",
+        "del",
+        "donde",
+        "el",
+        "ella",
+        "ellas",
+        "ellos",
+        "en",
+        "entre",
+        "era",
+        "es",
+        "esa",
+        "esas",
+        "ese",
+        "eso",
+        "esos",
+        "esta",
+        "estan",
+        "estas",
+        "este",
+        "esto",
+        "estos",
+        "fue",
+        "ha",
+        "han",
+        "hay",
+        "la",
+        "las",
+        "le",
+        "les",
+        "lo",
+        "los",
+        "mas",
+        "me",
+        "mi",
+        "mis",
+        "muy",
+        "ni",
+        "no",
+        "nos",
+        "o",
+        "otra",
+        "otro",
+        "para",
+        "pero",
+        "por",
+        "que",
+        "quien",
+        "se",
+        "ser",
+        "si",
+        "sin",
+        "sobre",
+        "son",
+        "su",
+        "sus",
+        "te",
+        "tu",
+        "tus",
+        "un",
+        "una",
+        "unas",
+        "uno",
+        "unos",
+        "y",
+        "ya",
+    }
+)
 
 NVIDIA_EXCLUDED_TOKENS = (
     "embed",
@@ -66,6 +148,15 @@ STUDY_SYSTEM_INSTRUCTION = (
     "Si las fuentes son un temario o imagen con lista de temas/reglas de examen (por ejemplo unidades, "
     "cantidad de preguntas o 'calculadora no permitida'), desarrolla contenido educativo preciso y completo "
     "sobre esos temas y respeta las reglas del examen indicadas. "
+    + MATH_FORMAT_RULE
+)
+
+CHAT_STRICT_SYSTEM_INSTRUCTION = (
+    "Eres un tutor de estudio ágil y claro en español. "
+    "Responde únicamente con la información presente en los fragmentos de documentos o imágenes proporcionados "
+    "por el estudiante e indica el nombre exacto del archivo en source_hint. "
+    "Si la duda pregunta por algo que no aparece en los fragmentos recibidos, dilo claramente sin inventar contenido externo. "
+    "Sé directo, ordenado y conciso (máximo 3 a 5 párrafos cortos o una lista breve). "
     + MATH_FORMAT_RULE
 )
 
@@ -648,13 +739,20 @@ def _cleanup_uploaded_files(client, uploaded_names: list[str]) -> None:
             pass
 
 
-def _generate_with_gemini_client(client, model_name: str, contents: list, schema, temperature: float):
+def _generate_with_gemini_client(
+    client,
+    model_name: str,
+    contents: list,
+    schema,
+    temperature: float,
+    system_instruction: str = STUDY_SYSTEM_INSTRUCTION,
+):
     chosen_model = _normalize_model_name(model_name) or FALLBACK_FLASH_MODEL
     response = client.models.generate_content(
         model=chosen_model,
         contents=contents,
         config=types.GenerateContentConfig(
-            system_instruction=STUDY_SYSTEM_INSTRUCTION,
+            system_instruction=system_instruction,
             response_mime_type="application/json",
             response_schema=schema,
             temperature=temperature,
@@ -761,18 +859,20 @@ def _nvidia_generate_single_model(
     schema,
     temperature: float,
     requester: Callable | None,
+    system_instruction: str = STUDY_SYSTEM_INSTRUCTION,
+    max_tokens: int = 8192,
 ):
     user_content = _nvidia_build_user_content(sources, prompt_text, schema, chosen_model)
     req = requester or _default_nvidia_requester
     payload = {
         "model": chosen_model,
         "messages": [
-            {"role": "system", "content": STUDY_SYSTEM_INSTRUCTION},
+            {"role": "system", "content": system_instruction},
             {"role": "user", "content": user_content},
         ],
         "response_format": {"type": "json_object"},
         "temperature": temperature,
-        "max_tokens": 8192,
+        "max_tokens": max_tokens,
     }
     if any(tok in chosen_model.lower() for tok in NVIDIA_THINKING_TOGGLE_MODELS):
         payload["chat_template_kwargs"] = {"enable_thinking": False}
@@ -808,6 +908,8 @@ def _nvidia_generate_structured(
     temperature: float,
     requester: Callable | None,
     fallback_used: list[str] | None = None,
+    system_instruction: str = STUDY_SYSTEM_INSTRUCTION,
+    max_tokens: int = 8192,
 ):
     clean_key = _require_key(api_key, "nvidia")
     chosen_model = (model_name or "").strip() or FALLBACK_NVIDIA_MODEL
@@ -826,7 +928,15 @@ def _nvidia_generate_structured(
         primary_model=chosen_model,
         discover_models=discover_nvidia,
         run_attempt=lambda m: _nvidia_generate_single_model(
-            clean_key, m, sources, prompt_text, schema, temperature, requester
+            clean_key,
+            m,
+            sources,
+            prompt_text,
+            schema,
+            temperature,
+            requester,
+            system_instruction=system_instruction,
+            max_tokens=max_tokens,
         ),
         provider="nvidia",
         fallback_used=fallback_used,
@@ -840,6 +950,7 @@ def _gemini_generate_with_fallback(
     schema,
     temperature: float,
     fallback_used: list[str] | None = None,
+    system_instruction: str = STUDY_SYSTEM_INSTRUCTION,
 ):
     chosen_model = _normalize_model_name(model_name) or FALLBACK_FLASH_MODEL
 
@@ -852,7 +963,9 @@ def _gemini_generate_with_fallback(
     return _execute_with_model_fallback(
         primary_model=chosen_model,
         discover_models=discover_gemini,
-        run_attempt=lambda m: _generate_with_gemini_client(client, m, contents, schema, temperature),
+        run_attempt=lambda m: _generate_with_gemini_client(
+            client, m, contents, schema, temperature, system_instruction=system_instruction
+        ),
         provider="gemini",
         fallback_used=fallback_used,
     )
@@ -869,11 +982,22 @@ def _run_topic_generation(
     client_factory: Callable | None = None,
     nvidia_requester: Callable | None = None,
     fallback_used: list[str] | None = None,
+    system_instruction: str = STUDY_SYSTEM_INSTRUCTION,
+    max_tokens: int = 8192,
 ):
     resolved = _resolve_provider(api_key, provider)
     if resolved == "nvidia":
         return _nvidia_generate_structured(
-            api_key, model_name, sources, prompt_text, schema, temperature, nvidia_requester, fallback_used=fallback_used
+            api_key,
+            model_name,
+            sources,
+            prompt_text,
+            schema,
+            temperature,
+            nvidia_requester,
+            fallback_used=fallback_used,
+            system_instruction=system_instruction,
+            max_tokens=max_tokens,
         )
 
     clean_key = _require_key(api_key, "gemini")
@@ -882,7 +1006,13 @@ def _run_topic_generation(
     try:
         contents, uploaded_names = _build_source_contents(client, sources, prompt_text)
         return _gemini_generate_with_fallback(
-            client, model_name, contents, schema, temperature, fallback_used=fallback_used
+            client,
+            model_name,
+            contents,
+            schema,
+            temperature,
+            fallback_used=fallback_used,
+            system_instruction=system_instruction,
         )
     except AIUserError:
         raise
@@ -1164,6 +1294,157 @@ def generate_interactive_site(
     return result
 
 
+def _normalize_for_search(text: str) -> str:
+    decomposed = unicodedata.normalize("NFD", (text or "").lower())
+    return "".join(ch for ch in decomposed if unicodedata.category(ch) != "Mn")
+
+
+def _extract_search_tokens(text: str) -> list[str]:
+    norm = _normalize_for_search(text)
+    tokens: list[str] = []
+    seen: set[str] = set()
+    for raw in re.findall(r"[a-z0-9]{2,}", norm):
+        if raw in _CHAT_STOPWORDS or raw in seen:
+            continue
+        seen.add(raw)
+        tokens.append(raw)
+    return tokens
+
+
+def _split_text_chunks(text: str, max_chars: int = CHAT_CHUNK_CHARS) -> list[str]:
+    paragraphs = [p.strip() for p in re.split(r"\n{2,}", text or "") if p.strip()]
+    if len(paragraphs) <= 1 and len(text or "") > max_chars:
+        paragraphs = [p.strip() for p in (text or "").splitlines() if p.strip()]
+    chunks: list[str] = []
+    buf: list[str] = []
+    buf_len = 0
+    for para in paragraphs:
+        if len(para) > max_chars:
+            if buf:
+                chunks.append("\n\n".join(buf))
+                buf, buf_len = [], 0
+            for start in range(0, len(para), max_chars):
+                chunks.append(para[start : start + max_chars])
+            continue
+        added = len(para) + (2 if buf else 0)
+        if buf and buf_len + added > max_chars:
+            chunks.append("\n\n".join(buf))
+            buf, buf_len = [para], len(para)
+        else:
+            buf.append(para)
+            buf_len += added
+    if buf:
+        chunks.append("\n\n".join(buf))
+    return chunks
+
+
+def _select_relevant_chat_sources(sources: list[dict], question: str, history: list[dict]) -> list[dict]:
+    if not sources:
+        raise AIUserError("Primero agrega al menos un texto, PDF o imagen al tema.")
+
+    query_tokens = _extract_search_tokens(question)
+    if len(query_tokens) <= 2 and history:
+        prev_context = " ".join(str(m.get("content") or "") for m in history[-2:])
+        for tok in _extract_search_tokens(prev_context):
+            if tok not in query_tokens:
+                query_tokens.append(tok)
+
+    passthrough_sources: list[dict] = []
+    chunk_records: list[dict] = []
+    text_filenames: dict[int, str] = {}
+
+    for src_idx, src in enumerate(sources):
+        kind = src.get("kind", "text")
+        filename = src.get("filename", "material")
+        extracted_text = (src.get("extracted_text") or "").strip()
+        if kind == "image" or (kind == "pdf" and not extracted_text):
+            passthrough_sources.append(src)
+            continue
+        if not extracted_text:
+            continue
+        text_filenames[src_idx] = filename
+        norm_filename = _normalize_for_search(filename)
+        for chunk_idx, chunk in enumerate(_split_text_chunks(extracted_text)):
+            norm_chunk = _normalize_for_search(chunk)
+            chunk_words = set(re.findall(r"[a-z0-9]{2,}", norm_chunk))
+            chunk_records.append(
+                {
+                    "src_idx": src_idx,
+                    "chunk_idx": chunk_idx,
+                    "filename": filename,
+                    "norm_filename": norm_filename,
+                    "text": chunk,
+                    "norm_text": norm_chunk,
+                    "words": chunk_words,
+                }
+            )
+
+    if not chunk_records:
+        return passthrough_sources
+
+    total_chunks = len(chunk_records)
+    doc_freq = {
+        tok: sum(1 for rec in chunk_records if tok in rec["words"] or (len(tok) >= 4 and tok in rec["norm_text"]))
+        for tok in query_tokens
+    }
+    for rec in chunk_records:
+        score = 0.0
+        for tok in query_tokens:
+            idf = math.log((total_chunks + 1.0) / (1.0 + doc_freq[tok])) + 1.0
+            if tok in rec["words"]:
+                score += 2.0 * idf
+            elif len(tok) >= 4 and tok in rec["norm_text"]:
+                score += 1.2 * idf
+            if tok in rec["norm_filename"]:
+                score += 0.8 * idf
+        rec["score"] = score
+
+    positive = [rec for rec in chunk_records if rec["score"] > 0]
+    selected_by_source: dict[int, list[dict]] = {}
+    used_chars = 0
+
+    if positive:
+        positive.sort(key=lambda r: (-r["score"], r["src_idx"], r["chunk_idx"]))
+        for rec in positive:
+            per_file = selected_by_source.setdefault(rec["src_idx"], [])
+            if len(per_file) >= 4 and len(text_filenames) > 1:
+                continue
+            chunk_len = len(rec["text"])
+            if used_chars + chunk_len > CHAT_MAX_CONTEXT_CHARS and used_chars > 0:
+                if used_chars >= CHAT_MAX_CONTEXT_CHARS - 200:
+                    break
+                continue
+            per_file.append(rec)
+            used_chars += chunk_len
+    else:
+        per_file_cap = max(800, CHAT_MAX_CONTEXT_CHARS // max(1, len(text_filenames)))
+        for src_idx in text_filenames:
+            first_chunks = [r for r in chunk_records if r["src_idx"] == src_idx]
+            file_used = 0
+            for rec in first_chunks:
+                if used_chars + len(rec["text"]) > CHAT_MAX_CONTEXT_CHARS or file_used >= per_file_cap:
+                    break
+                selected_by_source.setdefault(src_idx, []).append(rec)
+                used_chars += len(rec["text"])
+                file_used += len(rec["text"])
+
+    compact_text_sources: list[dict] = []
+    for src_idx, recs in selected_by_source.items():
+        if not recs:
+            continue
+        recs.sort(key=lambda r: r["chunk_idx"])
+        joined = "\n\n[...]\n\n".join(r["text"] for r in recs)
+        compact_text_sources.append(
+            {
+                "kind": "text",
+                "filename": text_filenames[src_idx],
+                "extracted_text": joined,
+            }
+        )
+
+    return [*compact_text_sources, *passthrough_sources]
+
+
 def answer_topic_question(
     api_key: str,
     model_name: str,
@@ -1176,37 +1457,41 @@ def answer_topic_question(
     nvidia_requester: Callable | None = None,
     fallback_used: list[str] | None = None,
 ) -> TopicChatOutput:
-    """Answer a student's free-form question grounded in selected study sources."""
+    """Answer a student's question quickly using only relevant chunks from marked study sources."""
     clean_question = (question or "").strip()
     if not clean_question:
         raise AIUserError("Escribe una pregunta para conversar con la IA.")
 
-    recent = (history or [])[-8:]
+    recent = (history or [])[-4:]
+    compact_sources = _select_relevant_chat_sources(sources, clean_question, recent)
+
     history_lines: list[str] = []
     for item in recent:
         who = "Estudiante" if item.get("role") == "user" else "Tutor"
-        text = str(item.get("content") or "").strip()
+        text = str(item.get("content") or "").strip()[:450]
         if text:
             history_lines.append(f"{who}: {text}")
     history_block = "\n".join(history_lines) if history_lines else "(Sin mensajes previos)"
 
     prompt = (
         f"Tema de estudio: '{topic_title}'.\n"
-        f"Historial reciente de conversación:\n{history_block}\n\n"
-        f"Nueva pregunta del estudiante: {clean_question}\n\n"
-        "Responde de forma clara, amable y precisa basándote en las fuentes seleccionadas. "
-        "Si el estudiante pregunta sobre una fórmula o ejercicio, muestra las ecuaciones con LaTeX ($...$ o $$...$$ "
-        "usando \\frac{}{}) y explica paso a paso cómo sustituir y despejar."
+        f"Historial reciente:\n{history_block}\n\n"
+        f"Pregunta actual: {clean_question}\n\n"
+        "Responde de forma ágil y clara basándote ÚNICAMENTE en los documentos anteriores (indica el nombre exacto del "
+        "archivo en source_hint). Si algo no aparece en ellos, dilo brevemente sin inventar información externa. "
+        "Si explicas fórmulas, usa LaTeX ($...$ o $$...$$ con \\frac{}{}) paso a paso."
     )
     return _run_topic_generation(
         api_key,
         model_name,
-        sources,
+        compact_sources,
         prompt,
         TopicChatOutput,
-        0.3,
+        0.2,
         provider,
         client_factory,
         nvidia_requester,
         fallback_used=fallback_used,
+        system_instruction=CHAT_STRICT_SYSTEM_INSTRUCTION,
+        max_tokens=CHAT_MAX_TOKENS,
     )

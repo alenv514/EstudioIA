@@ -969,6 +969,84 @@ class AIServiceAndFlaskTests(unittest.TestCase):
         self.assertIn('data-tab="chat"', html)
         self.assertIn('id="tab-chat"', html)
 
+    def test_chat_retrieval_optimizes_tokens_finds_matching_pdf_beyond_70k_and_avoids_pdf_bytes(self) -> None:
+        pdf_path = Path(self.temp_dir.name) / "08_Estequiometria.pdf"
+        pdf_path.write_bytes(b"%PDF-1.4\n%%EOF")
+        distractor = ("La fotosíntesis transforma energía lumínica en energía química en los cloroplastos. " * 600).strip()
+        sources = [
+            {"kind": "pdf", "filename": "01_Bio_1.pdf", "stored_path": str(pdf_path), "extracted_text": distractor},
+            {"kind": "pdf", "filename": "02_Bio_2.pdf", "stored_path": str(pdf_path), "extracted_text": distractor},
+            {"kind": "pdf", "filename": "03_Bio_3.pdf", "stored_path": str(pdf_path), "extracted_text": distractor},
+            {
+                "kind": "pdf",
+                "filename": "08_Estequiometria.pdf",
+                "stored_path": str(pdf_path),
+                "extracted_text": (
+                    "Introducción general de laboratorio.\n\n"
+                    "Cálculo de molaridad: La molaridad ($M$) expresa los moles de soluto por litro de disolución "
+                    "mediante la ecuación $$M = \\frac{n}{V}$$."
+                ),
+            },
+        ]
+
+        fake_models = FakeModelsAPI(
+            responses=[{"reply": r"Usa $$M = \frac{n}{V}$$.", "source_hint": "08_Estequiometria.pdf"}]
+        )
+        fake_files = FakeFilesAPI()
+        res_gem = ai_service.answer_topic_question(
+            "AIzaFake",
+            "gemini-2.5-flash",
+            "Química",
+            sources,
+            "¿Cómo se calcula la molaridad?",
+            provider="gemini",
+            client_factory=lambda _k: FakeGenAIClient(fake_models, fake_files),
+        )
+        self.assertEqual(res_gem.source_hint, "08_Estequiometria.pdf")
+        self.assertEqual(fake_files.uploads, [])
+        gem_contents = fake_models.calls[0]["contents"]
+        # Must NOT send raw PDF Part bytes when extracted_text is available for retrieval
+        self.assertTrue(all(isinstance(part, str) for part in gem_contents))
+        joined_gem = "\n".join(gem_contents)
+        self.assertIn("moles de soluto", joined_gem)
+        self.assertLessEqual(len(joined_gem), 16000)
+        self.assertIn("únicamente", fake_models.calls[0]["config"].system_instruction.lower())
+
+        nv_payloads = []
+
+        def fake_nvidia_requester(method, url, headers=None, json_body=None, timeout=60):
+            nv_payloads.append(json_body)
+            return SimpleNamespace(
+                status_code=200,
+                ok=True,
+                text="",
+                json=lambda: {
+                    "choices": [
+                        {"message": {"content": json.dumps({"reply": "Despejas n = M*V.", "source_hint": "08_Estequiometria.pdf"})}}
+                    ]
+                },
+            )
+
+        res_nv = ai_service.answer_topic_question(
+            "nvapi-fake-1234",
+            "nvidia/nemotron-3.5-super-vl-120b-a12b",
+            "Química",
+            sources,
+            "¿Y cómo despejo n?",
+            history=[
+                {"role": "user", "content": "¿Cómo se calcula la molaridad?"},
+                {"role": "assistant", "content": "Con M = n / V."},
+            ],
+            provider="nvidia",
+            nvidia_requester=fake_nvidia_requester,
+        )
+        self.assertEqual(res_nv.source_hint, "08_Estequiometria.pdf")
+        nv_user_prompt = nv_payloads[0]["messages"][1]["content"]
+        self.assertIn("08_Estequiometria.pdf", nv_user_prompt)
+        self.assertIn("moles de soluto", nv_user_prompt)
+        self.assertLessEqual(len(nv_user_prompt), 16500)
+        self.assertLessEqual(nv_payloads[0]["max_tokens"], 2500)
+
 
 if __name__ == "__main__":
     unittest.main()
